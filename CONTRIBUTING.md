@@ -49,7 +49,7 @@ whatever files it changes. Keep it that way when you edit them.
 | `build-cli-win64` | Build-develop | Builds `pktvisor-cli` for Windows and packages it with the `build-win64` binary. |
 | `code-coverage` | Debug Builds | Debug build with coverage, the unit tests, and a coverage report on the pull request. |
 | `pktvisor (…)` | Cross Compilation | Static `pktvisord` builds for x86_64 and aarch64. |
-| `pktvisor-cli (…)` | Cross Compilation | `pktvisor-cli` builds for Linux and macOS on each architecture. |
+| `pktvisor-cli (…)` | Cross Compilation | Builds `pktvisor-cli` for macOS x86_64, Linux arm and Linux arm64. Each of the five jobs builds all three, whatever its name says, and none builds Linux x86_64. |
 
 The packaging jobs (`package`, `package-*`, `merge-*`, `alpine-*`, `build`
 and `build-app-image-x64`) run only on pushes. On a pull request they show as
@@ -86,15 +86,20 @@ does not see the C/C++ packages that Conan installs.
   and push. If the failure has nothing to do with your change (a runner or
   network error), re-run the job. If it keeps failing, say so in the pull
   request.
+* **`code-coverage` on a pull request from a fork.** Its "Report coverage to
+  PR" step fails, because the workflow cannot comment on a pull request from
+  a fork. If the build and test steps before it passed, say so in the pull
+  request.
 * **An `Analyze (…)` job.** Re-run it. The code scanning results are not
   complete until every analysis has reported.
 * **A CodeQL alert.** The `CodeQL` check names the rule, the file and the
   line. Fix the code and push; the next analysis closes the alert. If you
   think the alert is wrong, explain why in the pull request. Only a
   maintainer can dismiss an alert.
-* **Dependency Review.** The job summary, and a comment on the pull request,
-  list the package, the advisory and the first version that fixes it.
-  Upgrade to that version. If there is no fixed version, or the vulnerable
+* **Dependency Review.** The job summary lists the package, the advisory and
+  the first version that fixes it. A pull request from a branch in this
+  repository also gets them as a comment; a pull request from a fork does
+  not, so read the job summary. Upgrade to that version. If there is no fixed version, or the vulnerable
   code cannot be reached, explain it in the pull request and a maintainer
   will decide.
 
