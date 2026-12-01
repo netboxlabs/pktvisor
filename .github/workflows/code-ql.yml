@@ -1,14 +1,30 @@
-#
 name: "CodeQL"
 
+# Scans C/C++ with CodeQL on every pull request to develop, on every push to
+# develop, and nightly, without building the code (build-mode: none).
+#
+# Code scanning compares a pull request with every analysis develop has, which
+# it names by workflow file and category, and the code scanning ruleset waits
+# until each one has a result for the pull request. Keep this file name, the
+# job ID `analyze`, the job without a matrix and the category `/language:cpp`,
+# so the pull request's result matches the one on develop. Changing any of
+# them can leave pull requests waiting for the old analysis.
+#
+# No path filter: a pull request that never gets a C/C++ result cannot merge
+# once the ruleset is active.
+
 on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop]
   schedule:
-  #run 5 minutes after midnight daily
+    # 5 minutes after midnight UTC, daily
     - cron: '5 0 * * *'
 
 jobs:
   analyze:
-    name: Analyze
+    name: Analyze (cpp)
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -18,87 +34,19 @@ jobs:
     strategy:
       fail-fast: false
 
-    env:
-      CC: gcc
-      CXX: g++
-
     steps:
     - name: Checkout repository
       uses: actions/checkout@v6
 
-    - name: Free disk space
-      run: | 
-        sudo swapoff -a
-        sudo rm -f /swapfile
-        sudo rm -rf /usr/share/dotnet
-        sudo rm -rf /usr/local/lib/android
-        sudo rm -rf /opt/ghc
-        sudo apt clean
-        df -h
-
-    # Initializes the CodeQL tools for scanning.
     - name: Initialize CodeQL
       uses: github/codeql-action/init@5c8a8a642e79153f5d047b10ec1cba1d1cc65699 #v3.35.1
       with:
         languages: 'cpp'
-        # If you wish to specify custom queries, you can do so here or in a config file.
-        # By default, queries listed here will override any specified in a config file.
-        # Prefix the list here with "+" to use these queries and those in the config file.
-        
-        # Details on CodeQL's query packs refer to : https://docs.github.com/en/code-security/code-scanning/automatically-scanning-your-code-for-vulnerabilities-and-errors/configuring-code-scanning#using-queries-in-ql-packs
-        # queries: security-extended,security-and-quality
+        build-mode: none
         queries: ./.github/codeql/security.qls
         config-file: ./.github/codeql/config.yml
-        
-    # Autobuild attempts to build any compiled languages  (C/C++, C#, or Java).
-    # If this step fails, then you should remove it and run the build manually (see below)
-    # - name: Autobuild
-    #   uses: github/codeql-action/autobuild@v2
-
-    # ℹ️ Command-line programs to run using the OS shell.
-    # 📚 See https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#jobsjob_idstepsrun
-
-    #   If the Autobuild fails above, remove it and uncomment the following three lines. 
-    #   modify them (or add more) to build your code if your project, please refer to the EXAMPLE below for guidance.
-
-    - run: |
-        # Run Build - set up dependencies, env vars, compile, and make test
-        #install conan
-        pip install --no-cache-dir conan --force-reinstall
-        # clone the repository, not sure if this needs to be done
-        git clone https://github.com/netboxlabs/pktvisor.git
-        cd pktvisor
-        mkdir build && cd build
-        # configure and handle dependencies
-        cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=./cmake/conan_provider.cmake ..
-        # build and run tests
-        sudo make all test
-        #remove conan files
-        rm -rf p/
 
     - name: Perform CodeQL Analysis
       uses: github/codeql-action/analyze@5c8a8a642e79153f5d047b10ec1cba1d1cc65699 #v3.35.1
       with:
         category: "/language:cpp"
-        output: sarif-results
-        upload: failure-only
-
-    - name: filter-sarif
-      uses: advanced-security/filter-sarif@2da736ff05ef065cb2894ac6892e47b5eac2c3c0 #v1.1
-      with:
-        patterns: |
-          -pktvisor/build/p/**/*
-        input: sarif-results/cpp.sarif
-        output: sarif-results/cpp.sarif
-
-    - name: Upload SARIF
-      uses: github/codeql-action/upload-sarif@5c8a8a642e79153f5d047b10ec1cba1d1cc65699 #v3.35.1
-      with:
-        sarif_file: sarif-results/cpp.sarif
-
-    - name: Upload loc as a Build Artifact
-      uses: actions/upload-artifact@v7
-      with:
-        name: sarif-results
-        path: sarif-results
-        retention-days: 1

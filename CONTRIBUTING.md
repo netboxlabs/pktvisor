@@ -33,6 +33,76 @@ guidelines, but ideation and development may take longer or be more involved.
   dependency is necessary, try to choose a well-known project, and to pin the
   version as specifically as possible.
 
+## Checks on a pull request
+
+Every pull request to `develop` runs the checks below. None of these
+workflows has a path filter, so each check reports on every pull request,
+whatever files it changes. Keep it that way when you edit them.
+
+### Build and test
+
+| Check | Workflow | What it does |
+|-------|----------|--------------|
+| `unit-tests-linux` | Build-develop | Release build on Ubuntu, then the unit tests (`ctest`). |
+| `unit-tests-mac` | Build-develop | Release build on macOS, then the unit tests. |
+| `build-win64` | Build-develop | Release build on Windows. It does not run the tests. |
+| `build-cli-win64` | Build-develop | Builds `pktvisor-cli` for Windows and packages it with the `build-win64` binary. |
+| `code-coverage` | Debug Builds | Debug build with coverage, the unit tests, and a coverage report on the pull request. |
+| `pktvisor (…)` | Cross Compilation | Static `pktvisord` builds for x86_64 and aarch64. |
+| `pktvisor-cli (…)` | Cross Compilation | Builds `pktvisor-cli` for macOS x86_64, Linux arm and Linux arm64. Each of the five jobs builds all three, whatever its name says, and none builds Linux x86_64. |
+
+The packaging jobs (`package`, `package-*`, `merge-*`, `alpine-*`, `build`
+and `build-app-image-x64`) run only on pushes. On a pull request they show as
+skipped.
+
+### Security
+
+| Check | Workflow | What it does |
+|-------|----------|--------------|
+| `Analyze (cpp)` | CodeQL | Scans the C/C++ code with CodeQL, without building it. |
+| `Analyze (go)`, `Analyze (python)` | CodeQL (Go/Python) | Scans the Go and Python code with CodeQL. |
+| `CodeQL` | (code scanning) | Posted by GitHub once the analyses are uploaded. It lists the alerts the pull request adds. |
+| `Dependency Review` | Dependency Review | Looks for known vulnerabilities in the dependencies the pull request adds or changes. |
+
+The CodeQL scans run the `security-extended` queries. A repository ruleset
+then checks the code scanning results of each pull request. It flags the pull
+request when:
+
+* an analysis that `develop` has (C/C++, Go or Python) has not reported for
+  the pull request yet; or
+* CodeQL finds an alert with severity `error`, or a security alert of `high`
+  or `critical` severity, and every line of the alert is in the pull
+  request's diff.
+
+Dependency review flags a dependency with a known vulnerability of `high` or
+`critical` severity in runtime scope. It reads GitHub's dependency graph: the
+Go modules, the Python test requirements and the GitHub Actions used here. It
+does not see the C/C++ packages that Conan installs.
+
+### When a check fails
+
+* **A build or test check.** Open the job's log from the pull request's Checks
+  tab. Reproduce it locally with the steps in [Build](README.md#build), fix it
+  and push. If the failure has nothing to do with your change (a runner or
+  network error), re-run the job. If it keeps failing, say so in the pull
+  request.
+* **`code-coverage` on a pull request from a fork.** Its "Report coverage to
+  PR" step fails, because the workflow cannot comment on a pull request from
+  a fork. If the build and test steps before it passed, say so in the pull
+  request.
+* **An `Analyze (…)` job.** Re-run it. The code scanning results are not
+  complete until every analysis has reported.
+* **A CodeQL alert.** The `CodeQL` check names the rule, the file and the
+  line. Fix the code and push; the next analysis closes the alert. If you
+  think the alert is wrong, explain why in the pull request. Only a
+  maintainer can dismiss an alert.
+* **Dependency Review.** The job summary lists the package, the advisory and
+  the first version that fixes it. A pull request from a branch in this
+  repository also gets them as a comment; a pull request from a fork does
+  not, so read the job summary. Upgrade to that version. If there is no fixed version, or the vulnerable
+  code cannot be reached, explain it in the pull request and a maintainer
+  will decide.
+
 ## Opening an issue
 
 Below are a few guidelines for opening an issue on one of NS1's open-source
