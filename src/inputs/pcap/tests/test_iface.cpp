@@ -2,6 +2,16 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_exception.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#ifdef __linux__
+#include "afpacket.h"
+#include <arpa/inet.h>
+#include <chrono>
+#include <cstdlib>
+#include <linux/if_ether.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#endif
 
 using namespace visor::input::pcap;
 using Catch::Matchers::StartsWith;
@@ -72,3 +82,59 @@ TEST_CASE("iface accepts a name, an IPv4 address or an IPv6 address", "[pcap][if
         CHECK_THROWS_WITH(stream.start(), StartsWith("Couldn't find interface by provided name: \"0.0.0.0\""));
     }
 }
+
+#ifdef __linux__
+// af_packet reads every frame as Ethernet, so it compiles a filter for Ethernet on any interface, and a filter that
+// does not compile is the config's, as for a libpcap capture
+TEST_CASE("af_packet compiles a bpf filter for the Ethernet frames it reads", "[pcap][af_packet]")
+{
+    using Catch::Matchers::Message;
+    struct sock_fprog bpf {
+    };
+    SECTION("a filter that compiles")
+    {
+        REQUIRE_NOTHROW(filter_try_compile("udp", &bpf));
+        CHECK(bpf.len > 0);
+        free(bpf.filter);
+    }
+    SECTION("one that does not")
+    {
+        CHECK_THROWS_MATCHES(filter_try_compile("not a ((( filter", &bpf), visor::ConfigException, Message("bpf \"not a ((( filter\" is not a valid filter"));
+    }
+}
+
+TEST_CASE("an af_packet capture refuses a bpf filter as its config, and takes a valid one on loopback, which it stops with no packet seen", "[pcap][af_packet]")
+{
+    using Catch::Matchers::Message;
+    // an af_packet capture opens a raw socket, which takes CAP_NET_RAW
+    auto fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+    if (fd == -1) {
+        SKIP("requires raw-socket privileges");
+    }
+    close(fd);
+
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_source", "af_packet");
+    stream.config_set("iface", "lo");
+    SECTION("a filter that does not compile")
+    {
+        stream.config_set("bpf", "not a ((( filter");
+        CHECK_THROWS_MATCHES(stream.start(), visor::ConfigException, Message("bpf \"not a ((( filter\" is not a valid filter"));
+    }
+    SECTION("a valid filter on loopback, whose interface type is not Ethernet's")
+    {
+        // one that matches nothing here, so the capture sees no packet: stopping it must not wait for one
+        stream.config_set("bpf", "udp port 9");
+        try {
+            stream.start();
+            // long enough for the capture to be waiting for a packet when it is stopped
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            stream.stop();
+        } catch (const PcapException &e) {
+            // the host may refuse the capture itself, such as the memory for its ring, but never the filter
+            CHECK_THAT(e.what(), !Catch::Matchers::ContainsSubstring("bpf filter"));
+            WARN(e.what());
+        }
+    }
+}
+#endif
