@@ -221,7 +221,7 @@ std::vector<Policy *> PolicyManager::load(const YAML::Node &policy_yaml, bool si
                         throw HandlerException(e.what());
                     }
                     handler_module->set_version(handler_config.version);
-                    policy_ptr->add_module(handler_module.get());
+                    policy_ptr->add_module(handler_module.get(), input_stream_name);
                     handler_modules.emplace_back(std::move(handler_module));
                 }
 
@@ -331,7 +331,7 @@ std::pair<std::unique_ptr<Policy>, std::string> PolicyManager::create_resources_
 
     auto resources_module = resources_handler_plugin->second->instantiate(input->name() + "-resources", input->add_event_proxy(Configurable()), &window_config, nullptr);
     auto module_name = resources_module->name();
-    resources_policy->add_module(resources_module.get());
+    resources_policy->add_module(resources_module.get(), input->name());
 
     resources_module->start();
     try {

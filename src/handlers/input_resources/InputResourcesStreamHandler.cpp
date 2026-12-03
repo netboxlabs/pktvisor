@@ -16,6 +16,7 @@ InputResourcesStreamHandler::InputResourcesStreamHandler(const std::string &name
     assert(proxy);
     // figure out which input stream we have
     if (proxy) {
+        _input_name = proxy->name();
         _pcap_proxy = dynamic_cast<PcapInputEventProxy *>(proxy);
         _dnstap_proxy = dynamic_cast<DnstapInputEventProxy *>(proxy);
         _mock_proxy = dynamic_cast<MockInputEventProxy *>(proxy);
@@ -82,15 +83,19 @@ void InputResourcesStreamHandler::process_policies_cb(const Policy *policy, Acti
 {
     int16_t policies_number = 0;
     int16_t handlers_count = 0;
+    // the policy's handlers on this input alone: a policy with several taps is attached to each tap's input as its
+    // handlers there are added, so its other inputs' handlers would be counted in part when it is attached and in
+    // full when it is detached
+    auto input_handlers = static_cast<int16_t>(policy->get_handlers_list_size(_input_name));
 
     switch (action) {
     case Action::AddPolicy:
         policies_number = 1;
-        handlers_count = policy->get_handlers_list_size();
+        handlers_count = input_handlers;
         break;
     case Action::RemovePolicy:
         policies_number = -1;
-        handlers_count = -policy->get_handlers_list_size();
+        handlers_count = -input_handlers;
         break;
     }
 

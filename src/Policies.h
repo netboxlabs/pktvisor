@@ -58,6 +58,8 @@ private:
     bool _modules_sequence{false};
     bool _merge_like_handlers{false};
     std::vector<AbstractRunnableModule *> _modules;
+    // how many of _modules each input feeds, by the input's name
+    std::map<std::string, size_t> _input_modules;
     // What the merged OpenTelemetry export last pushed: each handler's closed
     // window, or when a window that never closes was last pushed.
     std::vector<timespec> _otel_last_merged;
@@ -131,9 +133,12 @@ public:
         return _input_streams;
     }
 
-    void add_module(AbstractRunnableModule *m)
+    // m is a handler on the input named input_name: one that reads its events, or, in a sequence, one that follows
+    // the handler that does
+    void add_module(AbstractRunnableModule *m, const std::string &input_name)
     {
         _modules.push_back(m);
+        ++_input_modules[input_name];
     }
 
     const std::vector<AbstractRunnableModule *> &modules()
@@ -141,13 +146,17 @@ public:
         return _modules;
     }
 
-    size_t get_handlers_list_size() const
+    // The policy's handlers on the input named input_name: all of them there, or, in a sequence, the first, which
+    // passes the input's events on to the rest. A policy with several taps has handlers of its own on each tap's
+    // input, so an input counts only its own, the same number when the policy is attached to it and when it is
+    // detached, whatever order the policy reached its inputs in.
+    size_t get_handlers_list_size(const std::string &input_name) const
     {
-        if (_modules_sequence) {
-            return HANDLERS_SEQUENCE_SIZE;
-        } else {
-            return _modules.size();
+        auto found = _input_modules.find(input_name);
+        if (found == _input_modules.end()) {
+            return 0;
         }
+        return _modules_sequence ? HANDLERS_SEQUENCE_SIZE : found->second;
     }
 
     // life cycle

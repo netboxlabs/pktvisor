@@ -12,6 +12,31 @@
 
 using namespace visor::handler::resources;
 
+namespace {
+// a handler that does nothing: a policy only counts it
+class IdleHandler final : public visor::AbstractRunnableModule
+{
+public:
+    explicit IdleHandler(const std::string &name)
+        : visor::AbstractRunnableModule(name)
+    {
+    }
+
+    void start() override
+    {
+    }
+
+    void stop() override
+    {
+    }
+
+    std::string schema_key() const override
+    {
+        return "idle";
+    }
+};
+}
+
 TEST_CASE("Check resources for pcap input", "[pcap][resources]")
 {
     PcapInputStream stream{"pcap-test"};
@@ -54,6 +79,73 @@ TEST_CASE("Check resources for pcap input", "[pcap][resources]")
     CHECK(line == "# HELP base_total Total number of events");
     std::getline(output, line);
     CHECK(line == "# TYPE base_total gauge");
+}
+
+// A policy load attaches a policy with several taps to each tap's input once the policy's handlers there are added,
+// so when it is attached to one input its handlers on the next are still to come. An input counts only the
+// policy's handlers on it, the same when the policy is attached and when it is detached, so detaching it leaves the
+// count where it was, whichever input the policy reached first.
+TEST_CASE("An input counts only a policy's own handlers on it", "[pcap][resources]")
+{
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_udp.pcap");
+    stream.config_set("bpf", std::string());
+
+    visor::Config c;
+    c.config_set<uint64_t>("num_periods", 1);
+    InputResourcesStreamHandler resources_handler{"resource-test", stream.add_event_proxy(c), &c};
+    resources_handler.start();
+    auto counted = [&resources_handler](const std::string &name) {
+        nlohmann::json j;
+        resources_handler.metrics()->bucket(0)->to_json(j);
+        return j[name];
+    };
+
+    // another policy on the input, so that a detach that took off too much shows, rather than stopping at 0
+    IdleHandler other_handler{"other-test-handler"};
+    visor::Policy other{"other-test"};
+    other.add_module(&other_handler, stream.name());
+    stream.add_policy(&other);
+    REQUIRE(counted("handler_count") == 1);
+
+    IdleHandler here_a{"policy-test-here-a"}, here_b{"policy-test-here-b"};
+    IdleHandler there_a{"policy-test-there-a"}, there_b{"policy-test-there-b"};
+    visor::Policy policy{"policy-test"};
+    SECTION("the policy's first input")
+    {
+        policy.add_module(&here_a, stream.name());
+        policy.add_module(&here_b, stream.name());
+        stream.add_policy(&policy);
+        CHECK(counted("handler_count") == 3);
+        // its handlers on its second tap's input, which the load adds next
+        policy.add_module(&there_a, "pcap-other");
+        policy.add_module(&there_b, "pcap-other");
+    }
+    SECTION("the policy's second input")
+    {
+        policy.add_module(&there_a, "pcap-other");
+        policy.add_module(&there_b, "pcap-other");
+        policy.add_module(&here_a, stream.name());
+        policy.add_module(&here_b, stream.name());
+        stream.add_policy(&policy);
+        CHECK(counted("handler_count") == 3);
+    }
+    SECTION("a sequence: its first handler reads the input")
+    {
+        policy.set_modules_sequence(true);
+        policy.add_module(&here_a, stream.name());
+        policy.add_module(&here_b, stream.name());
+        stream.add_policy(&policy);
+        CHECK(counted("handler_count") == 2);
+        policy.add_module(&there_a, "pcap-other");
+        policy.add_module(&there_b, "pcap-other");
+    }
+    CHECK(counted("policy_count") == 2);
+
+    stream.remove_policy(&policy);
+    CHECK(counted("policy_count") == 1);
+    CHECK(counted("handler_count") == 1);
+    resources_handler.stop();
 }
 
 TEST_CASE("Check resources for dnstap input", "[dnstap][resources][!mayfail]")

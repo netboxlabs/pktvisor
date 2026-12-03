@@ -904,6 +904,62 @@ visor:
             type: net
 )";
 
+auto policies_config_two_live_taps = R"(
+version: "1.0"
+
+visor:
+  taps:
+    live_a:
+      input_type: pcap
+      config:
+        pcap_source: mock
+      tags:
+        group: g1
+    live_b:
+      input_type: pcap
+      config:
+        pcap_source: mock
+      tags:
+        group: g1
+)";
+
+// first_view on the tap named by the placeholder
+auto policies_config_one_tap = R"(
+version: "1.0"
+
+visor:
+  policies:
+    first_view:
+      kind: collection
+      input:
+        tap: {}
+        input_type: pcap
+      handlers:
+        modules:
+          first_net:
+            type: net
+)";
+
+auto policies_config_two_taps = R"(
+version: "1.0"
+
+visor:
+  policies:
+    second_view:
+      kind: collection
+      input:
+        tap_selector:
+          any:
+            - group: g1
+        input_type: pcap
+      handlers:
+        modules:
+          second_net:
+            type: net
+          second_dns:
+            type: dns
+)";
+
 auto policies_config_logic_error_on_start = R"(
 visor:
   taps:
@@ -963,6 +1019,17 @@ visor:
           netflow_flow:
             type: flow
 )";
+
+// the policies and handlers the resources policy of the input named input_name counts on it
+static std::pair<uint64_t, uint64_t> resources_counts(CoreRegistry &registry, const std::string &input_name)
+{
+    auto [resources, lock] = registry.policy_manager()->module_get_locked(input_name + "-resources");
+    auto resources_handler = dynamic_cast<handler::resources::InputResourcesStreamHandler *>(resources->modules()[0]);
+    REQUIRE(resources_handler);
+    json j;
+    resources_handler->metrics()->bucket(0)->to_json(j);
+    return {j["policy_count"].get<uint64_t>(), j["handler_count"].get<uint64_t>()};
+}
 
 TEST_CASE("Policies", "[policies]")
 {
@@ -1238,6 +1305,7 @@ TEST_CASE("Policies", "[policies]")
             input_name = policy->input_stream().back()->name();
             policies_before = policy->input_stream().back()->policies_count();
         }
+        auto counts_before = resources_counts(registry, input_name);
 
         // second_view reuses first_view's input and adds one that fails to start, so it fails before it has
         // started; it must still be detached from the input it shares
@@ -1247,6 +1315,10 @@ TEST_CASE("Policies", "[policies]")
             auto [input, lock] = registry.input_manager()->module_get_locked(input_name);
             CHECK(input->policies_count() == policies_before);
         }
+        // and its handlers there no longer counted, nor any it had on the other input
+        auto [policies_after, handlers_after] = resources_counts(registry, input_name);
+        CHECK(policies_after == counts_before.first);
+        CHECK(handlers_after == counts_before.second);
         CHECK_FALSE(registry.handler_manager()->module_exists("second_view-live_a-second_net"));
         CHECK_FALSE(registry.handler_manager()->module_exists("second_view-broken_b-second_net"));
         {
@@ -1698,6 +1770,42 @@ visor:
         CHECK(policy2->name() == "same_input");
         CHECK(policy2->input_stream().back()->name() == policy->input_stream().back()->name());
         lock2.unlock();
+    }
+}
+
+// A policy on two taps is attached to each tap's input once its handlers there are added. An input it shares with
+// another policy counts the policy's handlers there, two, whether the policy reaches that input first or second,
+// and goes back to what it counted before once the policy is removed. The load takes the taps in the tap map's
+// order, so each order is had by sharing either tap.
+TEST_CASE("A policy on two taps counts on a shared input only its handlers there", "[policies][resources]")
+{
+    for (const std::string shared : {"live_a", "live_b"}) {
+        CAPTURE(shared);
+        CoreRegistry registry;
+        visor::load_builtin_plugins(registry);
+        registry.start(nullptr);
+        YAML::Node taps = YAML::Load(policies_config_two_live_taps);
+        REQUIRE_NOTHROW(registry.tap_manager()->load(taps["visor"]["taps"]));
+        YAML::Node first = YAML::Load(fmt::format(fmt::runtime(policies_config_one_tap), shared));
+        REQUIRE_NOTHROW(registry.policy_manager()->load(first["visor"]["policies"]));
+
+        std::string input_name;
+        {
+            auto [policy, lock] = registry.policy_manager()->module_get_locked("first_view");
+            input_name = policy->input_stream().back()->name();
+        }
+        auto before = resources_counts(registry, input_name);
+
+        YAML::Node second = YAML::Load(policies_config_two_taps);
+        REQUIRE_NOTHROW(registry.policy_manager()->load(second["visor"]["policies"]));
+        auto [policies, handlers] = resources_counts(registry, input_name);
+        CHECK(policies == before.first + 1);
+        CHECK(handlers == before.second + 2);
+
+        REQUIRE_NOTHROW(registry.policy_manager()->remove_policy("second_view"));
+        auto [policies_after, handlers_after] = resources_counts(registry, input_name);
+        CHECK(policies_after == before.first);
+        CHECK(handlers_after == before.second);
     }
 }
 

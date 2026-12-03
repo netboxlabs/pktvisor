@@ -89,6 +89,8 @@ class InputResourcesStreamHandler final : public visor::StreamMetricsHandler<Inp
     ThreadMonitor _monitor;
     time_t _timer;
     timespec _timestamp;
+    // the input this handler measures, whose share of each policy's handlers it counts
+    std::string _input_name;
 
     PcapInputEventProxy *_pcap_proxy{nullptr};
     DnstapInputEventProxy *_dnstap_proxy{nullptr};
