@@ -633,6 +633,46 @@ TEST_CASE("dnstap refuses its config as a ConfigException", "[dnstap]")
         CHECK_THROWS_MATCHES(stream.start(), visor::ConfigException, Message("dnstap tcp host \"localhost\" is not an IPv4 or IPv6 address"));
         CHECK_FALSE(stream.running());
     }
+    SECTION("a tcp port with more than a number")
+    {
+        for (const std::string port : {"", "5354x", "5354 ", "53.54", "+5354", "0x14fa"}) {
+            CAPTURE(port);
+            DnstapInputStream stream{"dnstap-test"};
+            stream.config_set("tcp", "127.0.0.1:" + port);
+            CHECK_THROWS_MATCHES(stream.start(), visor::ConfigException, Message("unable to parse tcp address specification, use HOST:PORT"));
+            CHECK_FALSE(stream.running());
+        }
+    }
+    SECTION("a tcp port outside 1-65535, which the server would not listen on as written")
+    {
+        for (const std::string port : {"0", "-1", "65536", "70000", "99999999999999999999"}) {
+            CAPTURE(port);
+            DnstapInputStream stream{"dnstap-test"};
+            stream.config_set("tcp", "127.0.0.1:" + port);
+            CHECK_THROWS_MATCHES(stream.start(), visor::ConfigException, Message("dnstap tcp port " + port + " is out of range 1-65535"));
+            CHECK_FALSE(stream.running());
+        }
+    }
+}
+
+TEST_CASE("dnstap tcp ports 1 and 65535 are taken", "[dnstap][tcp]")
+{
+    for (const std::string port : {"1", "65535"}) {
+        CAPTURE(port);
+        DnstapInputStream stream{"dnstap-test"};
+        stream.config_set("tcp", "127.0.0.1:" + port);
+        try {
+            stream.start();
+            CHECK(stream.running());
+            stream.stop();
+        } catch (const visor::ConfigException &e) {
+            FAIL(e.what());
+        } catch (const std::exception &e) {
+            // the host may keep port 1 for privileged processes, but the config is not refused
+            CHECK_THAT(e.what(), Catch::Matchers::ContainsSubstring("dnstap server on 127.0.0.1:" + port + ": "));
+            WARN(e.what());
+        }
+    }
 }
 
 TEST_CASE("dnstap unix socket path that is not a socket is refused", "[dnstap][unix]")
