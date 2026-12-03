@@ -11,6 +11,12 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <fmt/format.h>
 #include <tuple>
+#ifdef __linux__
+#include <arpa/inet.h>
+#include <linux/if_ether.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 using namespace visor;
 
@@ -808,3 +814,44 @@ TEST_CASE("A policy POST that fails to start for a reason of the host answers 50
     CHECK(registry.policy_manager()->module_get_keys().empty());
     CHECK(registry.input_manager()->module_get_keys().empty());
 }
+
+#ifdef __linux__
+// An af_packet capture refuses a bpf filter as a libpcap one does: one that does not compile is the policy's, on any
+// interface, and a valid one starts on loopback too, whose interface type is not Ethernet's, or fails only for a
+// reason of the host.
+TEST_CASE("A policy POST on an af_packet tap answers its bpf filter as on a libpcap tap", "[api][policies][af_packet]")
+{
+    // an af_packet capture opens a raw socket, which takes CAP_NET_RAW
+    auto fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+    if (fd == -1) {
+        SKIP("requires raw-socket privileges");
+    }
+    close(fd);
+
+    CoreRegistry registry;
+    visor::load_builtin_plugins(registry);
+    registry.start(nullptr);
+    REQUIRE_NOTHROW(registry.tap_manager()->load_from_str("visor:\n  taps:\n    loopback:\n      input_type: pcap\n      config:\n        iface: lo\n        pcap_source: af_packet\n"));
+    auto on_loopback = [](const std::string &bpf) {
+        return core_policy("        tap: loopback\n        input_type: pcap\n        config:\n          bpf: " + bpf + "\n");
+    };
+
+    httplib::Response refused;
+    api::post_policies(*registry.policy_manager(), on_loopback("not a ((( filter"), refused);
+    CHECK(refused.status == 422);
+    CHECK_THAT(json::parse(refused.body)["error"].get<std::string>(), Catch::Matchers::StartsWith("policy [core] failed to start: bpf \"not a ((( filter\" is not a valid filter"));
+    CHECK(registry.policy_manager()->module_get_keys().empty());
+    CHECK(registry.input_manager()->module_get_keys().empty());
+
+    httplib::Response valid;
+    api::post_policies(*registry.policy_manager(), on_loopback("udp"), valid);
+    if (valid.status == 500) {
+        // the host may refuse the capture itself, such as the memory for its ring, but never the filter
+        CHECK_THAT(valid.body, !Catch::Matchers::ContainsSubstring("bpf filter"));
+        WARN(valid.body);
+    } else {
+        CHECK(valid.status == 201);
+        REQUIRE_NOTHROW(registry.policy_manager()->remove_policy("core"));
+    }
+}
+#endif

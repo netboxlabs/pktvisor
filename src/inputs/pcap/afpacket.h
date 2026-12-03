@@ -46,7 +46,6 @@ class AFPacket final
     unsigned int num_blocks;
 
     int interface;
-    int interface_type;
     std::string interface_name;
 
     struct sock_fprog bpf;
@@ -86,6 +85,6 @@ public:
     }
 };
 
-void filter_try_compile(const std::string &, struct sock_fprog *, int);
+void filter_try_compile(const std::string &, struct sock_fprog *);
 
 } // namespace visor
