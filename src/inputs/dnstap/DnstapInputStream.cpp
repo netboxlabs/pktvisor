@@ -5,6 +5,7 @@
 #include "DnstapInputStream.h"
 #include "DnstapException.h"
 #include "ThreadName.h"
+#include <charconv>
 #include <filesystem>
 #ifdef __GNUC__
 #pragma GCC diagnostic push
@@ -166,14 +167,20 @@ void DnstapInputStream::_create_frame_stream_tcp_socket()
         throw ConfigException("invalid tcp address specification, use HOST:PORT");
     }
 
-    std::string host;
-    unsigned int port;
-    try {
-        host = tcp_config.substr(0, tcp_config.find(':'));
-        port = std::stoul(tcp_config.substr(tcp_config.find(':') + 1, std::string::npos));
-    } catch (std::exception &err) {
+    auto host = tcp_config.substr(0, tcp_config.find(':'));
+    auto port_text = tcp_config.substr(tcp_config.find(':') + 1);
+    // the whole port as written, a decimal number
+    long long port_number = 0;
+    auto [parsed, parse_error] = std::from_chars(port_text.data(), port_text.data() + port_text.size(), port_number);
+    if (port_text.empty() || parsed != port_text.data() + port_text.size() || parse_error == std::errc::invalid_argument) {
         throw ConfigException("unable to parse tcp address specification, use HOST:PORT");
     }
+    // the server must listen on the port written, where the DNS server sends: 0 would listen on a random port, and the
+    // listener cuts a number past 16 bits down to another port
+    if (parse_error == std::errc::result_out_of_range || port_number < 1 || port_number > 65535) {
+        throw ConfigException(fmt::format("dnstap tcp port {} is out of range 1-65535", port_text));
+    }
+    auto port = static_cast<unsigned int>(port_number);
     // the server binds an address, not a host name
     sockaddr_storage bind_addr{};
     if (uv_ip4_addr(host.c_str(), static_cast<int>(port), reinterpret_cast<sockaddr_in *>(&bind_addr)) != 0

@@ -778,6 +778,11 @@ TEST_CASE("A policy POST its input or handler refuses as it starts answers 422, 
         {core_policy(ON_RESOLVERS, dns_handler("2.0", "              only_rcode:\n                - \"\"\n")), "DnsStreamHandler: only_rcode filter contained an invalid/unsupported rcode: "},
         // a listener address that is not one
         {core_policy("        tap: listeners\n        input_type: dnstap\n        config:\n          tcp: localhost:30131\n"), "dnstap tcp host \"localhost\" is not an IPv4 or IPv6 address"},
+        // a listener port the server would not listen on as written
+        {core_policy("        tap: listeners\n        input_type: dnstap\n        config:\n          tcp: 127.0.0.1:0\n"), "dnstap tcp port 0 is out of range 1-65535"},
+        {core_policy("        tap: listeners\n        input_type: dnstap\n        config:\n          tcp: 127.0.0.1:-1\n"), "dnstap tcp port -1 is out of range 1-65535"},
+        {core_policy("        tap: listeners\n        input_type: dnstap\n        config:\n          tcp: 127.0.0.1:65536\n"), "dnstap tcp port 65536 is out of range 1-65535"},
+        {core_policy("        tap: listeners\n        input_type: dnstap\n        config:\n          tcp: 127.0.0.1:70000\n"), "dnstap tcp port 70000 is out of range 1-65535"},
         // a BPF filter no capture can compile
         {core_policy("        tap: captures\n        input_type: pcap\n        config:\n          bpf: not a ((( filter\n"), "bpf \"not a ((( filter\" is not a valid filter"},
     };
