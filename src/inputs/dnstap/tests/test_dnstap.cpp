@@ -458,7 +458,8 @@ TEST_CASE("dnstap tcp socket on a port in use fails to start", "[dnstap][tcp]")
     // the second server must fail rather than run without listening on the port
     DnstapInputStream second{"dnstap-second"};
     second.config_set("tcp", "127.0.0.1:5354");
-    CHECK_THROWS_WITH(second.start(), Catch::Matchers::ContainsSubstring("dnstap server on 127.0.0.1:5354: address already in use"));
+    // a conflict with the other server, which the admin API answers with 409 while that server holds the port
+    CHECK_THROWS_MATCHES(second.start(), visor::AddressInUseException, Catch::Matchers::MessageMatches(Catch::Matchers::ContainsSubstring("dnstap server on 127.0.0.1:5354: address already in use")));
     CHECK_FALSE(second.running());
     CHECK_NOTHROW(second.stop());
 
@@ -590,7 +591,7 @@ TEST_CASE("dnstap unix socket another server listens on is refused", "[dnstap][u
     // the second server must fail rather than remove the first one's socket and take its clients
     DnstapInputStream second{"dnstap-second"};
     second.config_set("socket", path);
-    CHECK_THROWS_WITH(second.start(), "unable to bind dnstap server on " + path + ": address already in use");
+    CHECK_THROWS_MATCHES(second.start(), visor::AddressInUseException, Catch::Matchers::Message("unable to bind dnstap server on " + path + ": address already in use"));
     CHECK_FALSE(second.running());
     CHECK_NOTHROW(second.stop());
 
@@ -709,7 +710,7 @@ TEST_CASE("dnstap unix socket a datagram server listens on is refused", "[dnstap
 
     DnstapInputStream stream{"dnstap-test"};
     stream.config_set("socket", path);
-    CHECK_THROWS_WITH(stream.start(), "unable to bind dnstap server on " + path + ": address already in use");
+    CHECK_THROWS_MATCHES(stream.start(), visor::AddressInUseException, Catch::Matchers::Message("unable to bind dnstap server on " + path + ": address already in use"));
     CHECK_FALSE(stream.running());
     CHECK_NOTHROW(stream.stop());
     CHECK(std::filesystem::is_socket(path));

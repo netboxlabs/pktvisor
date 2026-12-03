@@ -277,7 +277,11 @@ void FlowInputStream::_create_frame_stream_udp_socket()
     // otherwise recv() starts on a socket that never got the port, and the input runs without receiving anything
     if (auto rc = _udp_server_h->bind(reinterpret_cast<const sockaddr &>(bind_addr)); rc < 0) {
         _close_unstarted_loop();
-        throw FlowException(fmt::format("unable to bind flow UDP server on {}:{}: {}", bind, port, uv_strerror(rc)));
+        auto error = fmt::format("unable to bind flow UDP server on {}:{}: {}", bind, port, uv_strerror(rc));
+        if (rc == UV_EADDRINUSE) {
+            throw AddressInUseException(error);
+        }
+        throw FlowException(error);
     }
     if (auto rc = _udp_server_h->recv(); rc < 0) {
         _close_unstarted_loop();

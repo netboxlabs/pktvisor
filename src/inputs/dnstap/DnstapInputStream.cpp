@@ -30,6 +30,18 @@
 
 namespace visor::input::dnstap {
 
+namespace {
+// an address another server holds is a conflict that lasts while that server runs, so the admin API answers 409 for
+// it. Any other failure to bind or listen stays the input's own
+[[noreturn]] void throw_listen_error(int rc, const std::string &error)
+{
+    if (rc == UV_EADDRINUSE) {
+        throw AddressInUseException(error);
+    }
+    throw DnstapException(error);
+}
+}
+
 #ifndef _WIN32
 namespace {
 // connects to the Unix socket at path: 0 when a server is there, ECONNREFUSED when its server is gone and left the
@@ -323,11 +335,11 @@ void DnstapInputStream::_create_frame_stream_tcp_socket()
     // uvw returns these errors rather than emitting them: a port another server holds must fail the start
     if (auto rc = _tcp_server_h->bind(host, port); rc < 0) {
         _close_unstarted_loop();
-        throw DnstapException(fmt::format("unable to bind dnstap server on {}: {}", config_get<std::string>("tcp"), uv_strerror(rc)));
+        throw_listen_error(rc, fmt::format("unable to bind dnstap server on {}: {}", config_get<std::string>("tcp"), uv_strerror(rc)));
     }
     if (auto rc = _tcp_server_h->listen(); rc < 0) {
         _close_unstarted_loop();
-        throw DnstapException(fmt::format("unable to listen with dnstap server on {}: {}", config_get<std::string>("tcp"), uv_strerror(rc)));
+        throw_listen_error(rc, fmt::format("unable to listen with dnstap server on {}: {}", config_get<std::string>("tcp"), uv_strerror(rc)));
     }
 
     // spawn the loop
@@ -510,11 +522,11 @@ void DnstapInputStream::_create_frame_stream_unix_socket()
     // uvw returns these errors rather than emitting them: a socket that cannot be bound must fail the start
     if (auto rc = _unix_server_h->bind(config_get<std::string>("socket")); rc < 0) {
         _close_unstarted_loop();
-        throw DnstapException(fmt::format("unable to bind dnstap server on {}: {}", config_get<std::string>("socket"), uv_strerror(rc)));
+        throw_listen_error(rc, fmt::format("unable to bind dnstap server on {}: {}", config_get<std::string>("socket"), uv_strerror(rc)));
     }
     if (auto rc = _unix_server_h->listen(); rc < 0) {
         _close_unstarted_loop();
-        throw DnstapException(fmt::format("unable to listen with dnstap server on {}: {}", config_get<std::string>("socket"), uv_strerror(rc)));
+        throw_listen_error(rc, fmt::format("unable to listen with dnstap server on {}: {}", config_get<std::string>("socket"), uv_strerror(rc)));
     }
 
     // spawn the loop

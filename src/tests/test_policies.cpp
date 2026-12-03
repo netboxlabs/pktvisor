@@ -1360,7 +1360,9 @@ TEST_CASE("Policies", "[policies]")
 
         // a different config on the same port gives a second input stream, whose listener cannot bind
         YAML::Node second = YAML::Load(policies_config_flow_port_in_use_second);
-        CHECK_THROWS_WITH(registry.policy_manager()->load(second["visor"]["policies"]), Catch::Matchers::StartsWith("policy [netflow_view] failed to start: unable to bind flow UDP server on 127.0.0.1:6346: "));
+        // the address keeps its type, so the admin API answers 409
+        CHECK_THROWS_MATCHES(registry.policy_manager()->load(second["visor"]["policies"]), AddressInUseException,
+            Catch::Matchers::MessageMatches(Catch::Matchers::StartsWith("policy [netflow_view] failed to start: unable to bind flow UDP server on 127.0.0.1:6346: ")));
         CHECK_FALSE(registry.policy_manager()->module_exists("netflow_view"));
         CHECK_FALSE(registry.handler_manager()->module_exists("netflow_view-flow_tap-netflow_flow"));
 

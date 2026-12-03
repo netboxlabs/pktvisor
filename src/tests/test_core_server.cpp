@@ -815,6 +815,73 @@ TEST_CASE("A policy POST that fails to start for a reason of the host answers 50
     CHECK(registry.input_manager()->module_get_keys().empty());
 }
 
+namespace {
+
+std::vector<std::string> sorted(std::vector<std::string> names)
+{
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+}
+
+// A port another policy listens on is a conflict that lasts while that policy runs, as a name in use is: it is not a
+// failure of the host. It answers 409 whatever the policy's name, creates nothing, and the policy that holds the port
+// keeps running.
+TEST_CASE("A policy POST whose input's port another policy listens on answers 409, whatever its name", "[api][policies]")
+{
+    CoreRegistry registry;
+    visor::load_builtin_plugins(registry);
+    registry.start(nullptr);
+    // two taps on each address: a policy on each gives two inputs, and the second cannot take the address
+    for (const std::string tap : {"flows", "other_flows"}) {
+        REQUIRE_NOTHROW(registry.tap_manager()->load_from_str("visor:\n  taps:\n    " + tap + ":\n      input_type: flow\n      config:\n        port: 30140\n        bind: 127.0.0.1\n"));
+    }
+    for (const std::string tap : {"listeners", "other_listeners"}) {
+        REQUIRE_NOTHROW(registry.tap_manager()->load_from_str("visor:\n  taps:\n    " + tap + ":\n      input_type: dnstap\n      config:\n        tcp: 127.0.0.1:30141\n"));
+    }
+    auto constexpr FLOW_HANDLER = "handlers:\n        modules:\n          core_flow:\n            type: flow\n";
+
+    httplib::Response held;
+    api::post_policies(*registry.policy_manager(), renamed(core_policy("        tap: flows\n        input_type: flow\n", FLOW_HANDLER), "flow_holder"), held);
+    REQUIRE(held.status == 201);
+    api::post_policies(*registry.policy_manager(), renamed(core_policy("        tap: listeners\n        input_type: dnstap\n"), "dnstap_holder"), held);
+    REQUIRE(held.status == 201);
+    const auto policies = sorted(registry.policy_manager()->module_get_keys());
+    const auto inputs = sorted(registry.input_manager()->module_get_keys());
+    const auto handlers = sorted(registry.handler_manager()->module_get_keys());
+
+    const std::vector<std::pair<std::string, std::string>> conflicts{
+        {core_policy("        tap: other_flows\n        input_type: flow\n", FLOW_HANDLER), "unable to bind flow UDP server on 127.0.0.1:30140: address already in use"},
+        // libuv may report a TCP address in use as the server binds or only as it listens
+        {core_policy("        tap: other_listeners\n        input_type: dnstap\n"), " dnstap server on 127.0.0.1:30141: address already in use"},
+    };
+    for (const auto &[body, error] : conflicts) {
+        for (const std::string name : {"core", "already_x"}) {
+            CAPTURE(body, name);
+            httplib::Response res;
+            api::post_policies(*registry.policy_manager(), renamed(body, name), res);
+            CHECK(res.status == 409);
+            auto message = json::parse(res.body)["error"].get<std::string>();
+            CHECK_THAT(message, Catch::Matchers::StartsWith(fmt::format("policy [{}] failed to start: unable to ", name)) && Catch::Matchers::EndsWith(error));
+        }
+    }
+
+    // nothing was created, and the policies that hold the ports still run on them
+    CHECK(sorted(registry.policy_manager()->module_get_keys()) == policies);
+    CHECK(sorted(registry.input_manager()->module_get_keys()) == inputs);
+    CHECK(sorted(registry.handler_manager()->module_get_keys()) == handlers);
+    for (const std::string holder : {"flow_holder", "dnstap_holder"}) {
+        CAPTURE(holder);
+        auto [policy, lock] = registry.policy_manager()->module_get_locked(holder);
+        CHECK(policy->running());
+        CHECK(policy->input_stream().back()->running());
+    }
+    for (const std::string holder : {"flow_holder", "dnstap_holder"}) {
+        REQUIRE_NOTHROW(registry.policy_manager()->remove_policy(holder));
+    }
+}
+
 #ifdef __linux__
 // An af_packet capture refuses a bpf filter as a libpcap one does: one that does not compile is the policy's, on any
 // interface, and a valid one starts on loopback too, whose interface type is not Ethernet's, or fails only for a
