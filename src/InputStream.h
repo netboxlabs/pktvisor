@@ -11,6 +11,18 @@
 
 namespace visor {
 
+// The address an input listens on, such as a UDP or TCP port or a unix socket, is already in use: by another policy
+// of this pktvisord or by another process. The conflict lasts while the other listener holds the address, so the
+// admin API answers 409 for it, not 500.
+class AddressInUseException : public std::runtime_error
+{
+public:
+    explicit AddressInUseException(const std::string &msg)
+        : std::runtime_error(msg)
+    {
+    }
+};
+
 class InputStream : public AbstractRunnableModule
 {
 

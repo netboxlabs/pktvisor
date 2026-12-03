@@ -4,6 +4,7 @@
 
 #include "CoreServer.h"
 #include "HandlerManager.h"
+#include "InputStream.h"
 #include "Metrics.h"
 #include "Policies.h"
 #include "PrometheusSerializer.h"
@@ -250,15 +251,17 @@ void period_error(const PeriodException &e, httplib::Response &res)
 
 // A POST the load refused. The load throws an invalid_argument for a body it refuses, as written or as the policy
 // starts, and yaml-cpp throws for a body that is not YAML or holds a value of the wrong shape: these routes read no
-// YAML but the body. A name in use is a ModuleExistsException, told by its type, since the message holds names the
-// body chose. Anything else, such as a port in use as a policy starts, is not the request's fault.
+// YAML but the body. A name in use is a ModuleExistsException, and an address in use as a policy starts, such as a
+// port another policy listens on, an AddressInUseException: both are told by their type, since the message holds names
+// the body chose, and both are conflicts that last while the other holds the name or the address. Anything else, such
+// as a file or interface the host does not have, is not the request's fault.
 void load_error(const std::exception &e, httplib::Response &res)
 {
     if (dynamic_cast<const YAML::ParserException *>(&e)) {
         res.status = 400;
     } else if (dynamic_cast<const std::invalid_argument *>(&e) || dynamic_cast<const YAML::Exception *>(&e)) {
         res.status = 422;
-    } else if (dynamic_cast<const ModuleExistsException *>(&e)) {
+    } else if (dynamic_cast<const ModuleExistsException *>(&e) || dynamic_cast<const AddressInUseException *>(&e)) {
         res.status = 409;
     } else {
         res.status = 500;

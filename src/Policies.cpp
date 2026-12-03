@@ -300,9 +300,13 @@ std::vector<Policy *> PolicyManager::load(const YAML::Node &policy_yaml, bool si
         } catch (const StreamHandlerException &e) {
             rollback();
             throw PolicyException(fmt::format("policy [{}] failed to start: {}", policy_name, e.what()));
+        } catch (const AddressInUseException &e) {
+            rollback();
+            // an input's address another listener holds, such as another policy's port: the admin API answers 409
+            throw AddressInUseException(fmt::format("policy [{}] failed to start: {}", policy_name, e.what()));
         } catch (const std::runtime_error &e) {
             rollback();
-            // a failure of the host, such as a port in use or a file it does not have: the admin API answers 500
+            // a failure of the host, such as a file or interface it does not have: the admin API answers 500
             throw std::runtime_error(fmt::format("policy [{}] failed to start: {}", policy_name, e.what()));
         } catch (...) {
             // anything else, such as a std::invalid_argument, is rethrown as it was so callers still tell it apart

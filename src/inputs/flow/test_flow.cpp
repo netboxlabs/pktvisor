@@ -219,9 +219,10 @@ TEST_CASE("flow udp socket on a port in use fails to start", "[flow][udp]")
     second.config_set("flow_type", "netflow");
     second.config_set("bind", bind);
     second.config_set("port", port);
-    // not a ConfigException: the host's, so the admin API answers 500
-    CHECK_THROWS_AS(second.start(), FlowException);
-    CHECK_THROWS_WITH(second.start(), Catch::Matchers::StartsWith("unable to bind flow UDP server on 127.0.0.1:6345: ") && Catch::Matchers::ContainsSubstring("address already in use"));
+    // not a ConfigException, nor the input's own FlowException: a conflict with the other listener, which the admin
+    // API answers with 409 while that listener holds the port
+    CHECK_THROWS_MATCHES(second.start(), visor::AddressInUseException,
+        Catch::Matchers::MessageMatches(Catch::Matchers::StartsWith("unable to bind flow UDP server on 127.0.0.1:6345: ") && Catch::Matchers::ContainsSubstring("address already in use")));
     CHECK_FALSE(second.running());
     CHECK_NOTHROW(second.stop());
 
