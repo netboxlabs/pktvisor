@@ -225,7 +225,7 @@ counters are written only in a window where they are above 0, so with `histogram
 the example below, a healthy HTTPS target is 4 series instead of about 10. The names and labels are those
 of `counters`.
 
-Written for every target in every window in which it was probed:
+Written for every target in every window in which it was probed or a result for it arrived:
 
 | Metric | Description |
 |--------|-------------|
@@ -250,15 +250,22 @@ Written only in a window where they are above 0:
 | `content_failures` | HTTP responses whose status passed but a response assertion failed |
 | `dns_response_failures` | `doh` only: responses with HTTP 2xx/3xx but a non-NOERROR or unparseable DNS rcode |
 
-A failure counter that is missing in a window in which the target was probed (`attempts` is written) was
-0 in that window. A target probed less often than once a window has no series at all in the windows
-between its probes. A query that reads a failure counter's instant value gets no data for a healthy
-target, not 0: query it over a range, such as `sum_over_time(netprobe_connect_failures[5m]) > 0`, or add a
-fallback such as `or (netprobe_attempts * 0)`. Pushed over OpenTelemetry, a series that stops has no
-staleness marker, so its last value stays visible to instant queries for the query lookback (5 minutes by
-default) after the target recovers. With `num_periods: 1` the bucket never rotates: the counts are
-cumulative from the policy's start, a failure counter stays written once it is above 0, and a query reads
-its increase instead.
+A failure counter that is missing in a window in which the target's `attempts` is written was 0 in that
+window. The presence of a target's series does not mean it was probed in that window. A `ping` or `tcp`
+probe counts its attempt when it is sent and its reply or timeout when that arrives, which can be in the
+next window: that window then has the target with `attempts` 0. `http` and `doh` count the attempt with
+its result. A target with neither a probe nor a result in a window has no series in that window.
+
+A query that reads a failure counter's instant value gets no data for a healthy target, not 0: query it
+over a range, such as `sum_over_time(netprobe_connect_failures[5m]) > 0`, or add a fallback such as
+`or (netprobe_attempts * 0)`. Pushed over OpenTelemetry, a series that stops has no staleness marker, so
+its last value stays visible to instant queries for the query lookback (5 minutes by default) after the
+target recovers.
+
+Use `availability` only with windows that rotate (`num_periods` 2 or more). With `num_periods: 1` the
+bucket never rotates and the counts are cumulative from the policy's start. A failure counter then first
+appears at its first failure, with no 0 before it, so `increase()` and `rate()` do not see that failure,
+and once written it stays written. Use `counters` there: its failure counters start at 0.
 
 It writes no `top_rcodes`, and no `response_min_us` or `response_max_us` (they need `counters`). With
 `counters` enabled as well, `counters` wins: every metric is written in every window. A pktvisord without
