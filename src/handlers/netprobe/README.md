@@ -185,8 +185,8 @@ All metrics are per-target (keyed by the name given in the `targets` config map)
 | `http_status_failures` | HTTP/DoH responses whose HTTP status failed the configured status checks (default: any status outside 2xx/3xx). See [Success semantics](#success-semantics) above for the full `failure_status`/`expected_status` precedence — this counter fires whenever that evaluation lands on "fail," whether by the default 2xx/3xx rule, an `expected_status` miss, or a `failure_status` hit. |
 | `content_failures` | HTTP responses whose status passed the status check but at least one configured response assertion failed — body (`expected_body`, `expected_body_regex`, `not_contains`, `body_not_matches_regex`), JSON (`json_path`/`json_equals`), size (`min_response_size_bytes`/`max_response_size_bytes`), header (`fail_if_header_matches`/`fail_if_header_not_matches`, `max_last_modified_diff_secs`) or protocol version (`valid_http_versions`). Never incremented together with `successes` or `http_status_failures` for the same response — HTTP-only (not applicable to `doh`, which has no response-assertion config). |
 | `top_status_codes` | Top HTTP status codes observed (e.g. `"200"`, `"404"`, `"503"`) |
-| `dns_response_failures` | DoH responses with HTTP 2xx/3xx but a non-NOERROR or unparseable DNS rcode |
-| `top_rcodes` | Top DNS response codes observed in DoH probes (e.g. `"NOERROR"`, `"NXDOMAIN"`, `"SRVFAIL"`, `"PARSE_ERROR"`) |
+| `dns_response_failures` | DoH responses with HTTP 2xx/3xx but a non-NOERROR or unparseable DNS rcode. Written for `doh` targets only |
+| `top_rcodes` | Top DNS response codes observed in DoH probes (e.g. `"NOERROR"`, `"NXDOMAIN"`, `"SRVFAIL"`, `"PARSE_ERROR"`). Written for `doh` targets only |
 | `tls_cert_expiry_epoch_sec` | Unix timestamp (seconds) of the earliest `notAfter` in the target's presented TLS certificate chain. Only present once at least one sample has carried cert info (absent entirely for plain-HTTP targets). On merge/rollup, the **latest non-zero value wins** (last-known-good, not max-of-window) — see the keep-alive note below for why this matters. Example alerting expression: fire a warning when `tls_cert_expiry_epoch_sec - time() < 14 * 86400` (certificate expires within 14 days). |
 
 **Keep-alive / cert-cache note:** each netprobe input stream shares one libcurl multi-handle (connection pool) across all its `http`/`doh` targets, so TCP+TLS connections are reused (keep-alive) across probe intervals whenever the server allows it. libcurl's `CERTINFO` is only populated on transfers that actually perform a fresh TLS handshake — a request served over a reused pooled connection reports no cert info at all. To keep `tls_cert_expiry_epoch_sec` from flapping to "absent" every time a connection is reused, the probe caches the last known expiry per target and reports it on every sample until a fresh handshake supersedes it.
@@ -217,6 +217,73 @@ These metrics are only emitted when the `http_response_phases` group is explicit
 | `response_connect_us` | TCP connect time quantiles in microseconds |
 | `response_tls_us` | TLS handshake time quantiles in microseconds |
 | `response_ttfb_us` | Time-to-first-byte quantiles in microseconds |
+
+### Availability (group: `availability`, off by default)
+
+The same counters as the `counters` group, for many targets at a low series count. A target's failure
+counters are written only in a window where they are above 0, so with `histograms` also disabled, as in
+the example below, a healthy HTTPS target is 4 series instead of about 10. The names and labels are those
+of `counters`.
+
+Written for every target in every window in which it was probed or a result for it arrived:
+
+| Metric | Description |
+|--------|-------------|
+| `attempts` | Total probe attempts |
+| `successes` | Total successful probes, 0 included |
+
+Written as under `counters`:
+
+| Metric | Description |
+|--------|-------------|
+| `top_status_codes` | Top HTTP status codes observed (`http` and `doh`). Prometheus and OpenTelemetry write it only in a window with at least one response; JSON always has the key, `[]` when empty |
+| `tls_cert_expiry_epoch_sec` | Once a sample has carried certificate information |
+
+Written only in a window where they are above 0:
+
+| Metric | Description |
+|--------|-------------|
+| `connect_failures` | TCP/socket connection failures |
+| `dns_lookup_failures` | DNS resolution failures |
+| `packets_timeout` | Probes that timed out |
+| `http_status_failures` | HTTP/DoH responses whose HTTP status failed the status checks |
+| `content_failures` | HTTP responses whose status passed but a response assertion failed |
+| `dns_response_failures` | `doh` only: responses with HTTP 2xx/3xx but a non-NOERROR or unparseable DNS rcode |
+
+A failure counter that is missing in a window in which the target's `attempts` is written was 0 in that
+window. The presence of a target's series does not mean it was probed in that window. A `ping` or `tcp`
+probe counts its attempt when it is sent and its reply or timeout when that arrives, which can be in the
+next window: that window then has the target with `attempts` 0. `http` and `doh` count the attempt with
+its result. A target with neither a probe nor a result in a window has no series in that window.
+
+A query that reads a failure counter's instant value gets no data for a healthy target, not 0: query it
+over a range, such as `sum_over_time(netprobe_connect_failures[5m]) > 0`, or add a fallback such as
+`or (netprobe_attempts * 0)`. Pushed over OpenTelemetry, a series that stops has no staleness marker, so
+its last value stays visible to instant queries for the query lookback (5 minutes by default) after the
+target recovers.
+
+Use `availability` only with windows that rotate (`num_periods` 2 or more). With `num_periods: 1` the
+bucket never rotates and the counts are cumulative from the policy's start. A failure counter then first
+appears at its first failure, with no 0 before it, so `increase()` and `rate()` do not see that failure,
+and once written it stays written. Use `counters` there: its failure counters start at 0.
+
+It writes no `top_rcodes`, and no `response_min_us` or `response_max_us` (they need `counters`). With
+`counters` enabled as well, `counters` wins: every metric is written in every window. A pktvisord without
+this group refuses a policy that names it, in `enable` or in `disable`:
+`availability is an invalid/unsupported metric group`.
+
+```yaml
+handlers:
+  modules:
+    netprobe_http:
+      type: netprobe
+      metric_groups:
+        enable:
+          - availability
+        disable:
+          - counters
+          - histograms
+```
 
 ---
 

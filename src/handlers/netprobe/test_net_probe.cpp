@@ -3,6 +3,7 @@
 #include <catch2/catch_test_visor.hpp>
 #include <catch2/otel_helpers.hpp>
 
+#include <set>
 #include <sstream>
 
 #ifdef __GNUC__
@@ -81,6 +82,41 @@ struct QuantilesFixture {
     }
 
     NetProbeMetricsManager *manager() { return const_cast<NetProbeMetricsManager *>(handler->metrics()); }
+};
+
+// A handler started with the given metric groups enabled, and disabled when `disable` is not empty.
+struct GroupsFixture {
+    visor::Config c;
+    NetProbeInputStream stream{"netprobe-groups"};
+    visor::InputEventProxy *proxy;
+    std::unique_ptr<NetProbeStreamHandler> handler;
+
+    explicit GroupsFixture(const visor::Configurable::StringList &enable, const visor::Configurable::StringList &disable = {}, uint64_t num_periods = 1)
+    {
+        c.config_set<uint64_t>("num_periods", num_periods);
+        proxy = stream.add_event_proxy(c);
+        handler = std::make_unique<NetProbeStreamHandler>("netprobe-groups", proxy, &c);
+        handler->config_set<visor::Configurable::StringList>("enable", enable);
+        if (!disable.empty()) {
+            handler->config_set<visor::Configurable::StringList>("disable", disable);
+        }
+        handler->start();
+    }
+
+    ~GroupsFixture()
+    {
+        handler->stop();
+    }
+
+    NetProbeMetricsManager *manager() { return const_cast<NetProbeMetricsManager *>(handler->metrics()); }
+};
+
+// The availability group alone, as a policy that wants the fewest series sets it.
+struct AvailabilityFixture : GroupsFixture {
+    explicit AvailabilityFixture(uint64_t num_periods = 1)
+        : GroupsFixture({"availability"}, {"counters", "histograms"}, num_periods)
+    {
+    }
 };
 
 enum class Path {
@@ -1352,6 +1388,324 @@ TEST_CASE("NetProbe DoH http_response_phases group: quantiles absent when not en
     CHECK(!j["targets"]["doh-no-phases"].contains("response_dns_us"));
     CHECK(!j["targets"]["doh-no-phases"].contains("response_connect_us"));
     CHECK(!j["targets"]["doh-no-phases"].contains("response_tls_us"));
+}
+
+namespace {
+
+json json_of(const NetProbeMetricsBucket *bucket)
+{
+    json j;
+    bucket->to_json(j);
+    return j;
+}
+
+std::string prometheus_of(const NetProbeMetricsBucket *bucket)
+{
+    visor::PrometheusSerializer out;
+    bucket->to_prometheus(out, {});
+    return out.finalize();
+}
+
+opentelemetry::proto::metrics::v1::ScopeMetrics opentelemetry_of(const NetProbeMetricsBucket *bucket)
+{
+    opentelemetry::proto::metrics::v1::ScopeMetrics scope;
+    timespec start_ts{0, 0};
+    timespec end_ts{1, 0};
+    bucket->to_opentelemetry(scope, start_ts, end_ts, {});
+    return scope;
+}
+
+const visor::http::HttpTimings sample_timings{/*total_us*/ 1000, /*dns_us*/ 100, /*connect_us*/ 200, /*tls_us*/ 300, /*ttfb_us*/ 400};
+
+visor::http::HttpSample http_sample(uint16_t status, uint64_t cert_expiry_epoch = 0, uint8_t content_check = 0)
+{
+    visor::http::HttpSample s;
+    s.status = status;
+    s.status_ok = (status >= 200 && status < 400);
+    s.timings = sample_timings;
+    s.content_check = content_check;
+    s.cert_expiry_epoch = cert_expiry_epoch;
+    return s;
+}
+
+// The HTTP and DoH failure paths stamp their event with the wall clock, so window tests do too.
+timespec now()
+{
+    timespec ts;
+    std::timespec_get(&ts, TIME_UTC);
+    return ts;
+}
+
+// The failure counters, which the availability group writes only while they are above 0.
+const std::vector<std::string> failure_counters{"connect_failures", "dns_lookup_failures", "packets_timeout", "http_status_failures", "content_failures", "dns_response_failures"};
+
+}
+
+TEST_CASE("counters: an HTTP target writes no DoH series", "[netprobe][doh][unit]")
+{
+    UnitFixture fx;
+    fx.manager()->process_netprobe_http_result(http_sample(200), "web", timespec{9000, 0});
+    fx.manager()->process_netprobe_http_failure(ErrorType::ConnectFailure, "web");
+    auto *bucket = fx.manager()->bucket(0);
+
+    auto j = json_of(bucket);
+    CHECK(!j["targets"]["web"].contains("dns_response_failures"));
+    CHECK(!j["targets"]["web"].contains("top_rcodes"));
+    CHECK(j["targets"]["web"]["connect_failures"] == 1);
+
+    auto s = prometheus_of(bucket);
+    CHECK(s.find("netprobe_dns_response_failures") == std::string::npos);
+    CHECK(s.find("netprobe_top_rcodes") == std::string::npos);
+
+    CHECK(visor::test::otel_gauge_sum(opentelemetry_of(bucket), "netprobe_dns_response_failures") == -1);
+}
+
+TEST_CASE("counters: a ping or TCP target writes no DoH series", "[netprobe][doh][unit]")
+{
+    UnitFixture fx;
+    fx.manager()->process_failure(ErrorType::Timeout, "gw");
+
+    auto j = json_of(fx.manager()->bucket(0));
+    CHECK(!j["targets"]["gw"].contains("dns_response_failures"));
+    CHECK(!j["targets"]["gw"].contains("top_rcodes"));
+    CHECK(j["targets"]["gw"]["packets_timeout"] == 1);
+}
+
+TEST_CASE("counters: a DoH response marks its target as DoH by itself", "[netprobe][doh][unit]")
+{
+    UnitFixture fx;
+    fx.manager()->live_bucket()->process_netprobe_doh(false, 200, 2, true, 0, sample_timings, "doh");
+
+    auto j = json_of(fx.manager()->bucket(0));
+    CHECK(j["targets"]["doh"]["dns_response_failures"] == 1);
+    CHECK(j["targets"]["doh"].contains("top_rcodes"));
+}
+
+TEST_CASE("counters: a DoH target still writes its DoH series", "[netprobe][doh][unit]")
+{
+    UnitFixture fx;
+    fx.manager()->process_netprobe_doh_result(200, 0, true, 0, sample_timings, "doh", timespec{9100, 0});
+    auto *bucket = fx.manager()->bucket(0);
+
+    auto j = json_of(bucket);
+    CHECK(j["targets"]["doh"]["dns_response_failures"] == 0);
+    CHECK(j["targets"]["doh"].contains("top_rcodes"));
+    CHECK(prometheus_of(bucket).find("netprobe_dns_response_failures{") != std::string::npos);
+    CHECK(visor::test::otel_gauge_sum(opentelemetry_of(bucket), "netprobe_dns_response_failures") == 0);
+}
+
+TEST_CASE("counters: a DoH target with only transport failures still writes dns_response_failures", "[netprobe][doh][unit]")
+{
+    UnitFixture fx;
+    fx.manager()->process_netprobe_doh_failure(ErrorType::ConnectFailure, "doh");
+
+    auto j = json_of(fx.manager()->bucket(0));
+    CHECK(j["targets"]["doh"]["dns_response_failures"] == 0);
+}
+
+TEST_CASE("counters: the DoH flag survives a merge", "[netprobe][doh][unit]")
+{
+    UnitFixture fx_a(2);
+    fx_a.manager()->process_netprobe_doh_failure(ErrorType::ConnectFailure, "doh");
+
+    UnitFixture fx_merged(2);
+    auto *merged = const_cast<NetProbeMetricsBucket *>(fx_merged.manager()->bucket(0));
+    merged->specialized_merge(*fx_a.manager()->bucket(0), visor::Metric::Aggregate::DEFAULT);
+
+    auto j = json_of(merged);
+    CHECK(j["targets"]["doh"]["dns_response_failures"] == 0);
+}
+
+TEST_CASE("availability: the group name is accepted and an unknown one is still refused", "[netprobe][availability][unit]")
+{
+    CHECK_NOTHROW(AvailabilityFixture());
+    CHECK_THROWS_AS(GroupsFixture({"no_such_group"}), visor::StreamHandlerException);
+}
+
+TEST_CASE("availability: a healthy HTTPS target writes only the always-sent series", "[netprobe][availability][unit]")
+{
+    AvailabilityFixture fx;
+    fx.manager()->process_netprobe_http_result(http_sample(200, 1900000000), "web", now());
+    fx.manager()->process_netprobe_http_result(http_sample(200, 1900000000), "web", now());
+    auto *bucket = fx.manager()->bucket(0);
+
+    auto j = json_of(bucket);
+    std::set<std::string> keys;
+    for (const auto &item : j["targets"]["web"].items()) {
+        keys.insert(item.key());
+    }
+    CHECK(keys == std::set<std::string>{"attempts", "successes", "top_status_codes", "tls_cert_expiry_epoch_sec"});
+    CHECK(j["targets"]["web"]["attempts"] == 2);
+    CHECK(j["targets"]["web"]["successes"] == 2);
+
+    auto s = prometheus_of(bucket);
+    for (const std::string name : {"netprobe_attempts{", "netprobe_successes{", "netprobe_top_status_codes{", "netprobe_tls_cert_expiry_epoch_sec{"}) {
+        INFO(name);
+        CHECK(s.find(name) != std::string::npos);
+    }
+    for (const auto &name : failure_counters) {
+        INFO(name);
+        CHECK(s.find("netprobe_" + name) == std::string::npos);
+    }
+    CHECK(s.find("netprobe_response_histogram_us") == std::string::npos);
+    CHECK(s.find("netprobe_response_min_us") == std::string::npos);
+
+    auto scope = opentelemetry_of(bucket);
+    CHECK(visor::test::otel_gauge_sum(scope, "netprobe_attempts") == 2);
+    CHECK(visor::test::otel_gauge_sum(scope, "netprobe_successes") == 2);
+    CHECK(visor::test::otel_gauge_sum(scope, "netprobe_tls_cert_expiry_epoch_sec") == 1900000000);
+    for (const auto &name : failure_counters) {
+        INFO(name);
+        CHECK(visor::test::otel_gauge_sum(scope, "netprobe_" + name) == -1);
+    }
+}
+
+TEST_CASE("availability: a failing target adds its failure counter for that window only", "[netprobe][availability][unit]")
+{
+    AvailabilityFixture fx(2);
+    fx.manager()->process_netprobe_http_failure(ErrorType::ConnectFailure, "web");
+    fx.manager()->process_netprobe_http_result(http_sample(200), "web", now());
+    auto *bucket = fx.manager()->bucket(0);
+
+    auto j = json_of(bucket);
+    auto s = prometheus_of(bucket);
+    auto scope = opentelemetry_of(bucket);
+    CHECK(j["targets"]["web"]["connect_failures"] == 1);
+    CHECK(s.find("netprobe_connect_failures{") != std::string::npos);
+    CHECK(visor::test::otel_gauge_sum(scope, "netprobe_connect_failures") == 1);
+    for (const auto &name : failure_counters) {
+        if (name == "connect_failures") {
+            continue;
+        }
+        INFO(name);
+        CHECK(!j["targets"]["web"].contains(name));
+        CHECK(s.find("netprobe_" + name) == std::string::npos);
+        CHECK(visor::test::otel_gauge_sum(scope, "netprobe_" + name) == -1);
+    }
+
+    auto later = now();
+    later.tv_sec += 61;
+    fx.handler->check_period_shift(later);
+    REQUIRE(fx.manager()->current_periods() == 2);
+    fx.manager()->process_netprobe_http_result(http_sample(200), "web", later);
+
+    auto next = json_of(fx.manager()->bucket(0));
+    CHECK(next["targets"]["web"]["attempts"] == 1);
+    CHECK(!next["targets"]["web"].contains("connect_failures"));
+}
+
+TEST_CASE("availability: a target that fails every probe still writes successes as 0", "[netprobe][availability][unit]")
+{
+    AvailabilityFixture fx;
+    fx.manager()->process_netprobe_http_failure(ErrorType::Timeout, "down");
+    fx.manager()->process_netprobe_http_failure(ErrorType::Timeout, "down");
+    auto *bucket = fx.manager()->bucket(0);
+
+    auto j = json_of(bucket);
+    REQUIRE(j["targets"]["down"].contains("successes"));
+    CHECK(j["targets"]["down"]["successes"] == 0);
+    CHECK(j["targets"]["down"]["attempts"] == 2);
+    CHECK(j["targets"]["down"]["packets_timeout"] == 2);
+    CHECK(visor::test::otel_gauge_sum(opentelemetry_of(bucket), "netprobe_successes") == 0);
+    CHECK(prometheus_of(bucket).find("netprobe_successes{") != std::string::npos);
+}
+
+TEST_CASE("availability: content and status failures are written while they happen", "[netprobe][availability][unit]")
+{
+    AvailabilityFixture fx;
+    fx.manager()->process_netprobe_http_result(http_sample(503), "web", now());
+    fx.manager()->process_netprobe_http_result(http_sample(200, 0, 2), "web", now());
+
+    auto j = json_of(fx.manager()->bucket(0));
+    CHECK(j["targets"]["web"]["http_status_failures"] == 1);
+    CHECK(j["targets"]["web"]["content_failures"] == 1);
+    CHECK(j["targets"]["web"]["successes"] == 0);
+}
+
+TEST_CASE("availability: a DoH target writes dns_response_failures only while above 0", "[netprobe][availability][unit]")
+{
+    AvailabilityFixture fx_ok;
+    fx_ok.manager()->process_netprobe_doh_result(200, 0, true, 0, sample_timings, "doh", now());
+    auto ok = json_of(fx_ok.manager()->bucket(0));
+    CHECK(ok["targets"]["doh"]["successes"] == 1);
+    CHECK(!ok["targets"]["doh"].contains("dns_response_failures"));
+    CHECK(!ok["targets"]["doh"].contains("top_rcodes"));
+
+    AvailabilityFixture fx_bad;
+    fx_bad.manager()->process_netprobe_doh_result(200, 2, true, 0, sample_timings, "doh", now());
+    auto bad = json_of(fx_bad.manager()->bucket(0));
+    CHECK(bad["targets"]["doh"]["dns_response_failures"] == 1);
+    // availability does not write top_rcodes: a bad rcode shows as dns_response_failures
+    CHECK(!bad["targets"]["doh"].contains("top_rcodes"));
+    CHECK(prometheus_of(fx_bad.manager()->bucket(0)).find("netprobe_top_rcodes") == std::string::npos);
+    CHECK(visor::test::otel_gauge_sum(opentelemetry_of(fx_bad.manager()->bucket(0)), "netprobe_top_rcodes") == -1);
+}
+
+TEST_CASE("availability: a TCP target writes timeouts only while above 0", "[netprobe][availability][unit]")
+{
+    AvailabilityFixture fx;
+    fx.manager()->process_netprobe_tcp(true, "gw", now());
+    fx.manager()->process_failure(ErrorType::Timeout, "gw");
+
+    auto j = json_of(fx.manager()->bucket(0));
+    CHECK(j["targets"]["gw"]["attempts"] == 1);
+    REQUIRE(j["targets"]["gw"].contains("successes"));
+    CHECK(j["targets"]["gw"]["successes"] == 0);
+    CHECK(j["targets"]["gw"]["packets_timeout"] == 1);
+    CHECK(!j["targets"]["gw"].contains("connect_failures"));
+}
+
+TEST_CASE("availability: a failure counter above 0 in one bucket survives a merge", "[netprobe][availability][unit]")
+{
+    AvailabilityFixture fx_a(2);
+    AvailabilityFixture fx_b(2);
+    fx_a.manager()->process_netprobe_http_result(http_sample(200), "web", now());
+    fx_b.manager()->process_netprobe_http_failure(ErrorType::ConnectFailure, "web");
+
+    AvailabilityFixture fx_merged(2);
+    auto *merged = const_cast<NetProbeMetricsBucket *>(fx_merged.manager()->bucket(0));
+    merged->specialized_merge(*fx_a.manager()->bucket(0), visor::Metric::Aggregate::DEFAULT);
+    merged->specialized_merge(*fx_b.manager()->bucket(0), visor::Metric::Aggregate::DEFAULT);
+
+    auto j = json_of(merged);
+    CHECK(j["targets"]["web"]["attempts"] == 2);
+    CHECK(j["targets"]["web"]["successes"] == 1);
+    CHECK(j["targets"]["web"]["connect_failures"] == 1);
+}
+
+TEST_CASE("availability with counters on writes what counters writes", "[netprobe][availability][unit]")
+{
+    // an HTTP target and a DoH target, each with a success and failures
+    auto feed = [](NetProbeMetricsManager *m) {
+        m->process_netprobe_http_result(http_sample(200), "web", now());
+        m->process_netprobe_http_failure(ErrorType::ConnectFailure, "web");
+        m->process_netprobe_doh_result(200, 0, true, 0, sample_timings, "doh", now());
+        m->process_netprobe_doh_result(200, 2, true, 0, sample_timings, "doh", now());
+        m->process_netprobe_doh_failure(ErrorType::ConnectFailure, "doh");
+    };
+    auto check_same_output = [](const NetProbeMetricsBucket *bucket, const NetProbeMetricsBucket *reference) {
+        CHECK(json_of(bucket) == json_of(reference));
+        CHECK(prometheus_of(bucket) == prometheus_of(reference));
+        CHECK(opentelemetry_of(bucket).SerializeAsString() == opentelemetry_of(reference).SerializeAsString());
+    };
+
+    SECTION("availability and counters, against the default groups")
+    {
+        GroupsFixture fx({"availability", "counters"});
+        UnitFixture reference;
+        feed(fx.manager());
+        feed(reference.manager());
+        check_same_output(fx.manager()->bucket(0), reference.manager()->bucket(0));
+    }
+
+    SECTION("all, against every other group")
+    {
+        GroupsFixture fx({"all"});
+        GroupsFixture reference({"counters", "histograms", "quantiles", "http_response_phases"});
+        feed(fx.manager());
+        feed(reference.manager());
+        check_same_output(fx.manager()->bucket(0), reference.manager()->bucket(0));
+    }
 }
 
 TEST_CASE("Net Probe TCP tests", "[netprobe][tcp]")

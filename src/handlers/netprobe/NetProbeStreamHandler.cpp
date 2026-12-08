@@ -180,9 +180,10 @@ void NetProbeMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Me
 
     for (const auto &target : other._targets_metrics) {
         const auto &targetId = target.first;
-        get_or_create_target(targetId);
+        auto &t = get_or_create_target(targetId);
+        t.doh = t.doh || target.second->doh;
 
-        if (group_enabled(group::NetProbeMetrics::Counters)) {
+        if (counting()) {
             _targets_metrics[targetId]->attempts += target.second->attempts;
             _targets_metrics[targetId]->successes += target.second->successes;
             _targets_metrics[targetId]->connect_failures += target.second->connect_failures;
@@ -239,17 +240,23 @@ void NetProbeMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::Lab
     for (const auto &target : _targets_metrics) {
         auto target_labels = labels_for_target(add_labels, target.first);
 
-        if (group_enabled(group::NetProbeMetrics::Counters)) {
+        if (counting()) {
             target.second->attempts.to_prometheus(ser, target_labels);
             target.second->successes.to_prometheus(ser, target_labels);
-            target.second->connect_failures.to_prometheus(ser, target_labels);
-            target.second->dns_failures.to_prometheus(ser, target_labels);
-            target.second->timed_out.to_prometheus(ser, target_labels);
-            target.second->http_status_failures.to_prometheus(ser, target_labels);
-            target.second->content_failures.to_prometheus(ser, target_labels);
+            for (const Counter *failures : {&target.second->connect_failures, &target.second->dns_failures, &target.second->timed_out, &target.second->http_status_failures, &target.second->content_failures}) {
+                if (write_failure(*failures)) {
+                    failures->to_prometheus(ser, target_labels);
+                }
+            }
             target.second->top_status_codes.to_prometheus(ser, target_labels);
-            target.second->dns_response_failures.to_prometheus(ser, target_labels);
-            target.second->top_rcodes.to_prometheus(ser, target_labels);
+            if (target.second->doh) {
+                if (write_failure(target.second->dns_response_failures)) {
+                    target.second->dns_response_failures.to_prometheus(ser, target_labels);
+                }
+                if (group_enabled(group::NetProbeMetrics::Counters)) {
+                    target.second->top_rcodes.to_prometheus(ser, target_labels);
+                }
+            }
             if (target.second->tls_cert_expiry_epoch != 0) {
                 target.second->tls_cert_expiry.clear();
                 target.second->tls_cert_expiry += target.second->tls_cert_expiry_epoch;
@@ -314,17 +321,23 @@ void NetProbeMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, t
     for (const auto &target : _targets_metrics) {
         auto target_labels = labels_for_target(add_labels, target.first);
 
-        if (group_enabled(group::NetProbeMetrics::Counters)) {
+        if (counting()) {
             target.second->attempts.to_opentelemetry(scope, start_ts, end_ts, target_labels);
             target.second->successes.to_opentelemetry(scope, start_ts, end_ts, target_labels);
-            target.second->connect_failures.to_opentelemetry(scope, start_ts, end_ts, target_labels);
-            target.second->dns_failures.to_opentelemetry(scope, start_ts, end_ts, target_labels);
-            target.second->timed_out.to_opentelemetry(scope, start_ts, end_ts, target_labels);
-            target.second->http_status_failures.to_opentelemetry(scope, start_ts, end_ts, target_labels);
-            target.second->content_failures.to_opentelemetry(scope, start_ts, end_ts, target_labels);
+            for (const Counter *failures : {&target.second->connect_failures, &target.second->dns_failures, &target.second->timed_out, &target.second->http_status_failures, &target.second->content_failures}) {
+                if (write_failure(*failures)) {
+                    failures->to_opentelemetry(scope, start_ts, end_ts, target_labels);
+                }
+            }
             target.second->top_status_codes.to_opentelemetry(scope, start_ts, end_ts, target_labels);
-            target.second->dns_response_failures.to_opentelemetry(scope, start_ts, end_ts, target_labels);
-            target.second->top_rcodes.to_opentelemetry(scope, start_ts, end_ts, target_labels);
+            if (target.second->doh) {
+                if (write_failure(target.second->dns_response_failures)) {
+                    target.second->dns_response_failures.to_opentelemetry(scope, start_ts, end_ts, target_labels);
+                }
+                if (group_enabled(group::NetProbeMetrics::Counters)) {
+                    target.second->top_rcodes.to_opentelemetry(scope, start_ts, end_ts, target_labels);
+                }
+            }
             if (target.second->tls_cert_expiry_epoch != 0) {
                 target.second->tls_cert_expiry.clear();
                 target.second->tls_cert_expiry += target.second->tls_cert_expiry_epoch;
@@ -390,17 +403,23 @@ void NetProbeMetricsBucket::to_json(json &j) const
     for (const auto &target : _targets_metrics) {
         auto targetId = target.first;
 
-        if (group_enabled(group::NetProbeMetrics::Counters)) {
+        if (counting()) {
             target.second->attempts.to_json(j["targets"][targetId]);
             target.second->successes.to_json(j["targets"][targetId]);
-            target.second->connect_failures.to_json(j["targets"][targetId]);
-            target.second->dns_failures.to_json(j["targets"][targetId]);
-            target.second->timed_out.to_json(j["targets"][targetId]);
-            target.second->http_status_failures.to_json(j["targets"][targetId]);
-            target.second->content_failures.to_json(j["targets"][targetId]);
+            for (const Counter *failures : {&target.second->connect_failures, &target.second->dns_failures, &target.second->timed_out, &target.second->http_status_failures, &target.second->content_failures}) {
+                if (write_failure(*failures)) {
+                    failures->to_json(j["targets"][targetId]);
+                }
+            }
             target.second->top_status_codes.to_json(j["targets"][targetId]);
-            target.second->dns_response_failures.to_json(j["targets"][targetId]);
-            target.second->top_rcodes.to_json(j["targets"][targetId]);
+            if (target.second->doh) {
+                if (write_failure(target.second->dns_response_failures)) {
+                    target.second->dns_response_failures.to_json(j["targets"][targetId]);
+                }
+                if (group_enabled(group::NetProbeMetrics::Counters)) {
+                    target.second->top_rcodes.to_json(j["targets"][targetId]);
+                }
+            }
             if (target.second->tls_cert_expiry_epoch != 0) {
                 target.second->tls_cert_expiry.clear();
                 target.second->tls_cert_expiry += target.second->tls_cert_expiry_epoch;
@@ -479,7 +498,7 @@ void NetProbeMetricsBucket::process_failure(ErrorType error, const std::string &
 {
     std::unique_lock lock(_mutex);
     get_or_create_target(target);
-    if (group_enabled(group::NetProbeMetrics::Counters)) {
+    if (counting()) {
         switch (error) {
         case ErrorType::DnsLookupFailure:
             ++_targets_metrics[target]->dns_failures;
@@ -504,11 +523,14 @@ bool NetProbeStreamHandler::_filtering([[maybe_unused]] pcpp::Packet *payload)
     return false;
 }
 
-void NetProbeMetricsBucket::process_attempts([[maybe_unused]] bool deep, const std::string &target)
+void NetProbeMetricsBucket::process_attempts([[maybe_unused]] bool deep, const std::string &target, bool doh)
 {
     std::unique_lock lock(_mutex);
-    get_or_create_target(target);
-    if (group_enabled(group::NetProbeMetrics::Counters)) {
+    auto &t = get_or_create_target(target);
+    if (doh) {
+        t.doh = true;
+    }
+    if (counting()) {
         ++_targets_metrics[target]->attempts;
     }
 }
@@ -518,7 +540,7 @@ void NetProbeMetricsBucket::new_transaction(bool deep, NetProbeTransaction xact)
     std::unique_lock lock(_mutex);
 
     get_or_create_target(xact.target);
-    if (group_enabled(group::NetProbeMetrics::Counters)) {
+    if (counting()) {
         ++_targets_metrics[xact.target]->successes;
     }
 
@@ -640,7 +662,7 @@ void NetProbeMetricsBucket::process_netprobe_http(bool deep, const visor::http::
 
     // Counters (status outcome) are always recorded when the group is on —
     // like new_transaction's successes++ (not gated on `deep`).
-    if (group_enabled(group::NetProbeMetrics::Counters)) {
+    if (counting()) {
         t.top_status_codes.update(std::to_string(sample.status));
         if (!sample.status_ok) {
             ++t.http_status_failures;
@@ -692,8 +714,9 @@ void NetProbeMetricsBucket::process_netprobe_doh(bool deep, uint16_t http_status
     std::unique_lock lock(_mutex);
 
     auto &t = get_or_create_target(target);
+    t.doh = true;
 
-    if (group_enabled(group::NetProbeMetrics::Counters)) {
+    if (counting()) {
         // DoH responses are HTTP responses too: record the HTTP status breakdown (like the HTTP
         // probe) in addition to the DNS rcode breakdown below.
         t.top_status_codes.update(std::to_string(http_status));
@@ -736,7 +759,7 @@ void NetProbeMetricsBucket::process_netprobe_doh(bool deep, uint16_t http_status
 void NetProbeMetricsManager::process_netprobe_doh_result(uint16_t http_status, uint8_t rcode, bool parse_ok, uint64_t cert_expiry_epoch, const visor::http::HttpTimings &timings, const std::string &target, timespec stamp)
 {
     new_event(stamp);
-    live_bucket()->process_attempts(_deep_sampling_now, target);
+    live_bucket()->process_attempts(_deep_sampling_now, target, true);
     live_bucket()->process_netprobe_doh(_deep_sampling_now, http_status, rcode, parse_ok, cert_expiry_epoch, timings, target);
 }
 
@@ -745,7 +768,7 @@ void NetProbeMetricsManager::process_netprobe_doh_failure(ErrorType error, const
     timespec stamp;
     std::timespec_get(&stamp, TIME_UTC);
     new_event(stamp);
-    live_bucket()->process_attempts(_deep_sampling_now, target);
+    live_bucket()->process_attempts(_deep_sampling_now, target, true);
     live_bucket()->process_failure(error, target);
 }
 

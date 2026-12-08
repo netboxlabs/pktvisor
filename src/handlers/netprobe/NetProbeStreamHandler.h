@@ -37,7 +37,9 @@ enum NetProbeMetrics : visor::MetricGroupIntType {
     Counters,
     Quantiles,
     Histograms,
-    HttpResponsePhases
+    HttpResponsePhases,
+    // attempts and successes always, the failure counters only in a window where they are above 0
+    Availability
 };
 }
 
@@ -67,6 +69,9 @@ struct Target {
     Quantile<uint64_t> q_tls_us;
     Quantile<uint64_t> q_ttfb_us;
     Quantile<uint64_t> q_response_size;
+    // Whether the bucket counted a DoH attempt for the target: dns_response_failures and top_rcodes are
+    // written for DoH targets only. Set whatever the metric groups, and kept by a merge.
+    bool doh{false};
 
     Target()
         : q_time_us(NET_PROBE_SCHEMA, {"response_quantiles_us"}, "Net Probe quantile in microseconds")
@@ -112,6 +117,19 @@ protected:
     // TopN metrics) if it doesn't exist yet. Callers must already hold _mutex.
     Target &get_or_create_target(const std::string &target);
 
+    // Whether the counters are kept: under the counters group or the availability group.
+    bool counting() const
+    {
+        return group_enabled(group::NetProbeMetrics::Counters) || group_enabled(group::NetProbeMetrics::Availability);
+    }
+
+    // Whether a failure counter is written: always under the counters group, and under the availability group
+    // alone only in a window where it is above 0.
+    bool write_failure(const Counter &failures) const
+    {
+        return group_enabled(group::NetProbeMetrics::Counters) || failures.value() > 0;
+    }
+
     // The labels of `target`'s series: add_labels (the policy's attributes, policy, handler and tap), the
     // target's attributes over them, and `target` itself last. Callers must already hold _mutex.
     Metric::LabelMap labels_for_target(const Metric::LabelMap &add_labels, const std::string &target) const;
@@ -151,7 +169,8 @@ public:
 
     void process_filtered();
     void process_failure(ErrorType error, const std::string &target);
-    void process_attempts(bool deep, const std::string &target);
+    // Count an attempt; `doh` marks the target as a DoH test.
+    void process_attempts(bool deep, const std::string &target, bool doh = false);
     void new_transaction(bool deep, NetProbeTransaction xact);
     void process_netprobe_http(bool deep, const visor::http::HttpSample &sample, const std::string &target);
     void process_netprobe_doh(bool deep, uint16_t http_status, uint8_t rcode, bool parse_ok, uint64_t cert_expiry_epoch, const visor::http::HttpTimings &timings, const std::string &target);
@@ -237,7 +256,8 @@ class NetProbeStreamHandler final : public visor::StreamMetricsHandler<NetProbeM
         {"counters", group::NetProbeMetrics::Counters},
         {"quantiles", group::NetProbeMetrics::Quantiles},
         {"histograms", group::NetProbeMetrics::Histograms},
-        {"http_response_phases", group::NetProbeMetrics::HttpResponsePhases}};
+        {"http_response_phases", group::NetProbeMetrics::HttpResponsePhases},
+        {"availability", group::NetProbeMetrics::Availability}};
 
     void probe_signal_send(pcpp::Packet &, TestType, const std::string &, timespec);
     void probe_signal_recv(pcpp::Packet &, TestType, const std::string &, timespec);
