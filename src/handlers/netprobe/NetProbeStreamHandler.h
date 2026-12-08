@@ -37,7 +37,9 @@ enum NetProbeMetrics : visor::MetricGroupIntType {
     Counters,
     Quantiles,
     Histograms,
-    HttpResponsePhases
+    HttpResponsePhases,
+    // attempts and successes always, the failure counters only in a window where they are above 0
+    Availability
 };
 }
 
@@ -114,6 +116,19 @@ protected:
     // Return the metrics for `target`, creating it (with the current top-N settings applied to its
     // TopN metrics) if it doesn't exist yet. Callers must already hold _mutex.
     Target &get_or_create_target(const std::string &target);
+
+    // Whether the counters are kept: under the counters group or the availability group.
+    bool counting() const
+    {
+        return group_enabled(group::NetProbeMetrics::Counters) || group_enabled(group::NetProbeMetrics::Availability);
+    }
+
+    // Whether a failure counter is written: always under the counters group, and under the availability group
+    // alone only in a window where it is above 0.
+    bool write_failure(const Counter &failures) const
+    {
+        return group_enabled(group::NetProbeMetrics::Counters) || failures.value() > 0;
+    }
 
     // The labels of `target`'s series: add_labels (the policy's attributes, policy, handler and tap), the
     // target's attributes over them, and `target` itself last. Callers must already hold _mutex.
@@ -241,7 +256,8 @@ class NetProbeStreamHandler final : public visor::StreamMetricsHandler<NetProbeM
         {"counters", group::NetProbeMetrics::Counters},
         {"quantiles", group::NetProbeMetrics::Quantiles},
         {"histograms", group::NetProbeMetrics::Histograms},
-        {"http_response_phases", group::NetProbeMetrics::HttpResponsePhases}};
+        {"http_response_phases", group::NetProbeMetrics::HttpResponsePhases},
+        {"availability", group::NetProbeMetrics::Availability}};
 
     void probe_signal_send(pcpp::Packet &, TestType, const std::string &, timespec);
     void probe_signal_recv(pcpp::Packet &, TestType, const std::string &, timespec);
