@@ -221,10 +221,11 @@ These metrics are only emitted when the `http_response_phases` group is explicit
 ### Availability (group: `availability`, off by default)
 
 The same counters as the `counters` group, for many targets at a low series count. A target's failure
-counters are written only in a window where they are above 0, so a healthy HTTPS target is 4 series
-instead of about 10. The names and labels are those of `counters`.
+counters are written only in a window where they are above 0, so with `histograms` also disabled, as in
+the example below, a healthy HTTPS target is 4 series instead of about 10. The names and labels are those
+of `counters`.
 
-Written for every target in every window:
+Written for every target in every window in which it was probed:
 
 | Metric | Description |
 |--------|-------------|
@@ -235,7 +236,7 @@ Written as under `counters`:
 
 | Metric | Description |
 |--------|-------------|
-| `top_status_codes` | Top HTTP status codes observed (`http` and `doh`), in a window with at least one response |
+| `top_status_codes` | Top HTTP status codes observed (`http` and `doh`). Prometheus and OpenTelemetry write it only in a window with at least one response; JSON always has the key, `[]` when empty |
 | `tls_cert_expiry_epoch_sec` | Once a sample has carried certificate information |
 
 Written only in a window where they are above 0:
@@ -249,15 +250,20 @@ Written only in a window where they are above 0:
 | `content_failures` | HTTP responses whose status passed but a response assertion failed |
 | `dns_response_failures` | `doh` only: responses with HTTP 2xx/3xx but a non-NOERROR or unparseable DNS rcode |
 
-A failure counter that is missing in a window was 0 in that window. A query that reads its instant value
-gets no data for a healthy target, not 0: query it over a range, such as
-`sum_over_time(netprobe_connect_failures[5m]) > 0`, or add a fallback such as `or (netprobe_attempts * 0)`.
-Pushed over OpenTelemetry, a series that stops has no staleness marker, so its last value stays visible
-to instant queries for the query lookback (5 minutes by default) after the target recovers.
+A failure counter that is missing in a window in which the target was probed (`attempts` is written) was
+0 in that window. A target probed less often than once a window has no series at all in the windows
+between its probes. A query that reads a failure counter's instant value gets no data for a healthy
+target, not 0: query it over a range, such as `sum_over_time(netprobe_connect_failures[5m]) > 0`, or add a
+fallback such as `or (netprobe_attempts * 0)`. Pushed over OpenTelemetry, a series that stops has no
+staleness marker, so its last value stays visible to instant queries for the query lookback (5 minutes by
+default) after the target recovers. With `num_periods: 1` the bucket never rotates: the counts are
+cumulative from the policy's start, a failure counter stays written once it is above 0, and a query reads
+its increase instead.
 
 It writes no `top_rcodes`, and no `response_min_us` or `response_max_us` (they need `counters`). With
 `counters` enabled as well, `counters` wins: every metric is written in every window. A pktvisord without
-this group refuses a policy that enables it: `availability is an invalid/unsupported metric group`.
+this group refuses a policy that names it, in `enable` or in `disable`:
+`availability is an invalid/unsupported metric group`.
 
 ```yaml
 handlers:
