@@ -1626,6 +1626,8 @@ TEST_CASE("availability: a DoH target writes dns_response_failures only while ab
     CHECK(bad["targets"]["doh"]["dns_response_failures"] == 1);
     // availability does not write top_rcodes: a bad rcode shows as dns_response_failures
     CHECK(!bad["targets"]["doh"].contains("top_rcodes"));
+    CHECK(prometheus_of(fx_bad.manager()->bucket(0)).find("netprobe_top_rcodes") == std::string::npos);
+    CHECK(visor::test::otel_gauge_sum(opentelemetry_of(fx_bad.manager()->bucket(0)), "netprobe_top_rcodes") == -1);
 }
 
 TEST_CASE("availability: a TCP target writes timeouts only while above 0", "[netprobe][availability][unit]")
@@ -1662,9 +1664,18 @@ TEST_CASE("availability: a failure counter above 0 in one bucket survives a merg
 
 TEST_CASE("availability with counters on writes what counters writes", "[netprobe][availability][unit]")
 {
+    // an HTTP target and a DoH target, each with a success and failures
     auto feed = [](NetProbeMetricsManager *m) {
         m->process_netprobe_http_result(http_sample(200), "web", now());
         m->process_netprobe_http_failure(ErrorType::ConnectFailure, "web");
+        m->process_netprobe_doh_result(200, 0, true, 0, sample_timings, "doh", now());
+        m->process_netprobe_doh_result(200, 2, true, 0, sample_timings, "doh", now());
+        m->process_netprobe_doh_failure(ErrorType::ConnectFailure, "doh");
+    };
+    auto check_same_output = [](const NetProbeMetricsBucket *bucket, const NetProbeMetricsBucket *reference) {
+        CHECK(json_of(bucket) == json_of(reference));
+        CHECK(prometheus_of(bucket) == prometheus_of(reference));
+        CHECK(opentelemetry_of(bucket).SerializeAsString() == opentelemetry_of(reference).SerializeAsString());
     };
 
     SECTION("availability and counters, against the default groups")
@@ -1673,8 +1684,7 @@ TEST_CASE("availability with counters on writes what counters writes", "[netprob
         UnitFixture reference;
         feed(fx.manager());
         feed(reference.manager());
-        CHECK(json_of(fx.manager()->bucket(0)) == json_of(reference.manager()->bucket(0)));
-        CHECK(prometheus_of(fx.manager()->bucket(0)) == prometheus_of(reference.manager()->bucket(0)));
+        check_same_output(fx.manager()->bucket(0), reference.manager()->bucket(0));
     }
 
     SECTION("all, against every other group")
@@ -1683,8 +1693,7 @@ TEST_CASE("availability with counters on writes what counters writes", "[netprob
         GroupsFixture reference({"counters", "histograms", "quantiles", "http_response_phases"});
         feed(fx.manager());
         feed(reference.manager());
-        CHECK(json_of(fx.manager()->bucket(0)) == json_of(reference.manager()->bucket(0)));
-        CHECK(prometheus_of(fx.manager()->bucket(0)) == prometheus_of(reference.manager()->bucket(0)));
+        check_same_output(fx.manager()->bucket(0), reference.manager()->bucket(0));
     }
 }
 
