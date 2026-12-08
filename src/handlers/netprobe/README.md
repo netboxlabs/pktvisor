@@ -230,8 +230,13 @@ Written for every target in every window:
 |--------|-------------|
 | `attempts` | Total probe attempts |
 | `successes` | Total successful probes, 0 included |
-| `top_status_codes` | Top HTTP status codes observed (`http` and `doh`) |
-| `tls_cert_expiry_epoch_sec` | As under `counters`: once a sample has carried certificate information |
+
+Written as under `counters`:
+
+| Metric | Description |
+|--------|-------------|
+| `top_status_codes` | Top HTTP status codes observed (`http` and `doh`), in a window with at least one response |
+| `tls_cert_expiry_epoch_sec` | Once a sample has carried certificate information |
 
 Written only in a window where they are above 0:
 
@@ -243,6 +248,12 @@ Written only in a window where they are above 0:
 | `http_status_failures` | HTTP/DoH responses whose HTTP status failed the status checks |
 | `content_failures` | HTTP responses whose status passed but a response assertion failed |
 | `dns_response_failures` | `doh` only: responses with HTTP 2xx/3xx but a non-NOERROR or unparseable DNS rcode |
+
+A failure counter that is missing in a window was 0 in that window. A query that reads its instant value
+gets no data for a healthy target, not 0: query it over a range, such as
+`sum_over_time(netprobe_connect_failures[5m]) > 0`, or add a fallback such as `or (netprobe_attempts * 0)`.
+Pushed over OpenTelemetry, a series that stops has no staleness marker, so its last value stays visible
+to instant queries for the query lookback (5 minutes by default) after the target recovers.
 
 It writes no `top_rcodes`, and no `response_min_us` or `response_max_us` (they need `counters`). With
 `counters` enabled as well, `counters` wins: every metric is written in every window. A pktvisord without
