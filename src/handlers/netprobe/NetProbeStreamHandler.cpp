@@ -714,6 +714,7 @@ void NetProbeMetricsBucket::process_netprobe_doh(bool deep, uint16_t http_status
     std::unique_lock lock(_mutex);
 
     auto &t = get_or_create_target(target);
+    t.doh = true;
 
     if (counting()) {
         // DoH responses are HTTP responses too: record the HTTP status breakdown (like the HTTP

@@ -1467,7 +1467,18 @@ TEST_CASE("counters: a ping or TCP target writes no DoH series", "[netprobe][doh
 
     auto j = json_of(fx.manager()->bucket(0));
     CHECK(!j["targets"]["gw"].contains("dns_response_failures"));
+    CHECK(!j["targets"]["gw"].contains("top_rcodes"));
     CHECK(j["targets"]["gw"]["packets_timeout"] == 1);
+}
+
+TEST_CASE("counters: a DoH response marks its target as DoH by itself", "[netprobe][doh][unit]")
+{
+    UnitFixture fx;
+    fx.manager()->live_bucket()->process_netprobe_doh(false, 200, 2, true, 0, sample_timings, "doh");
+
+    auto j = json_of(fx.manager()->bucket(0));
+    CHECK(j["targets"]["doh"]["dns_response_failures"] == 1);
+    CHECK(j["targets"]["doh"].contains("top_rcodes"));
 }
 
 TEST_CASE("counters: a DoH target still writes its DoH series", "[netprobe][doh][unit]")
