@@ -233,6 +233,17 @@ Metric::LabelMap NetProbeMetricsBucket::labels_for_target(const Metric::LabelMap
     return labels;
 }
 
+// The serialisers hold the bucket's lock shared, so two can run at once (a Prometheus scrape and an
+// OpenTelemetry export, say). A value computed while serialising goes into a copy of its metric, never
+// into the bucket.
+static Counter with_value(const Counter &metric, uint64_t value)
+{
+    Counter copy(metric);
+    copy.clear();
+    copy += value;
+    return copy;
+}
+
 void NetProbeMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels) const
 {
     std::shared_lock r_lock(_mutex);
@@ -258,23 +269,16 @@ void NetProbeMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::Lab
                 }
             }
             if (target.second->tls_cert_expiry_epoch != 0) {
-                target.second->tls_cert_expiry.clear();
-                target.second->tls_cert_expiry += target.second->tls_cert_expiry_epoch;
-                target.second->tls_cert_expiry.to_prometheus(ser, target_labels);
+                with_value(target.second->tls_cert_expiry, target.second->tls_cert_expiry_epoch).to_prometheus(ser, target_labels);
             }
         }
 
         bool h_max_min{true};
         if (group_enabled(group::NetProbeMetrics::Histograms)) {
             try {
-                target.second->minimum.clear();
-                target.second->maximum.clear();
-
                 if (group_enabled(group::NetProbeMetrics::Counters)) {
-                    target.second->minimum += target.second->h_time_us.get_min();
-                    target.second->minimum.to_prometheus(ser, target_labels);
-                    target.second->maximum += target.second->h_time_us.get_max();
-                    target.second->maximum.to_prometheus(ser, target_labels);
+                    with_value(target.second->minimum, target.second->h_time_us.get_min()).to_prometheus(ser, target_labels);
+                    with_value(target.second->maximum, target.second->h_time_us.get_max()).to_prometheus(ser, target_labels);
                 }
 
                 target.second->h_time_us.to_prometheus(ser, target_labels);
@@ -288,13 +292,8 @@ void NetProbeMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::Lab
         if (group_enabled(group::NetProbeMetrics::Quantiles)) {
             try {
                 if (!h_max_min && group_enabled(group::NetProbeMetrics::Counters)) {
-                    target.second->minimum.clear();
-                    target.second->maximum.clear();
-
-                    target.second->minimum += target.second->q_time_us.get_min();
-                    target.second->minimum.to_prometheus(ser, target_labels);
-                    target.second->maximum += target.second->q_time_us.get_max();
-                    target.second->maximum.to_prometheus(ser, target_labels);
+                    with_value(target.second->minimum, target.second->q_time_us.get_min()).to_prometheus(ser, target_labels);
+                    with_value(target.second->maximum, target.second->q_time_us.get_max()).to_prometheus(ser, target_labels);
                 }
                 target.second->q_time_us.to_prometheus(ser, target_labels);
                 target.second->q_response_size.to_prometheus(ser, target_labels);
@@ -339,23 +338,16 @@ void NetProbeMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, t
                 }
             }
             if (target.second->tls_cert_expiry_epoch != 0) {
-                target.second->tls_cert_expiry.clear();
-                target.second->tls_cert_expiry += target.second->tls_cert_expiry_epoch;
-                target.second->tls_cert_expiry.to_opentelemetry(scope, start_ts, end_ts, target_labels);
+                with_value(target.second->tls_cert_expiry, target.second->tls_cert_expiry_epoch).to_opentelemetry(scope, start_ts, end_ts, target_labels);
             }
         }
 
         bool h_max_min{true};
         if (group_enabled(group::NetProbeMetrics::Histograms)) {
             try {
-                target.second->minimum.clear();
-                target.second->maximum.clear();
-
                 if (group_enabled(group::NetProbeMetrics::Counters)) {
-                    target.second->minimum += target.second->h_time_us.get_min();
-                    target.second->minimum.to_opentelemetry(scope, start_ts, end_ts, target_labels);
-                    target.second->maximum += target.second->h_time_us.get_max();
-                    target.second->maximum.to_opentelemetry(scope, start_ts, end_ts, target_labels);
+                    with_value(target.second->minimum, target.second->h_time_us.get_min()).to_opentelemetry(scope, start_ts, end_ts, target_labels);
+                    with_value(target.second->maximum, target.second->h_time_us.get_max()).to_opentelemetry(scope, start_ts, end_ts, target_labels);
                 }
 
                 target.second->h_time_us.to_opentelemetry(scope, start_ts, end_ts, target_labels);
@@ -369,13 +361,8 @@ void NetProbeMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, t
         if (group_enabled(group::NetProbeMetrics::Quantiles)) {
             try {
                 if (!h_max_min && group_enabled(group::NetProbeMetrics::Counters)) {
-                    target.second->minimum.clear();
-                    target.second->maximum.clear();
-
-                    target.second->minimum += target.second->q_time_us.get_min();
-                    target.second->minimum.to_opentelemetry(scope, start_ts, end_ts, target_labels);
-                    target.second->maximum += target.second->q_time_us.get_max();
-                    target.second->maximum.to_opentelemetry(scope, start_ts, end_ts, target_labels);
+                    with_value(target.second->minimum, target.second->q_time_us.get_min()).to_opentelemetry(scope, start_ts, end_ts, target_labels);
+                    with_value(target.second->maximum, target.second->q_time_us.get_max()).to_opentelemetry(scope, start_ts, end_ts, target_labels);
                 }
                 target.second->q_time_us.to_opentelemetry(scope, start_ts, end_ts, target_labels);
                 target.second->q_response_size.to_opentelemetry(scope, start_ts, end_ts, target_labels);
@@ -421,23 +408,16 @@ void NetProbeMetricsBucket::to_json(json &j) const
                 }
             }
             if (target.second->tls_cert_expiry_epoch != 0) {
-                target.second->tls_cert_expiry.clear();
-                target.second->tls_cert_expiry += target.second->tls_cert_expiry_epoch;
-                target.second->tls_cert_expiry.to_json(j["targets"][targetId]);
+                with_value(target.second->tls_cert_expiry, target.second->tls_cert_expiry_epoch).to_json(j["targets"][targetId]);
             }
         }
 
         bool h_max_min{true};
         if (group_enabled(group::NetProbeMetrics::Histograms)) {
             try {
-                target.second->minimum.clear();
-                target.second->maximum.clear();
-
                 if (group_enabled(group::NetProbeMetrics::Counters)) {
-                    target.second->minimum += target.second->h_time_us.get_min();
-                    target.second->minimum.to_json(j["targets"][targetId]);
-                    target.second->maximum += target.second->h_time_us.get_max();
-                    target.second->maximum.to_json(j["targets"][targetId]);
+                    with_value(target.second->minimum, target.second->h_time_us.get_min()).to_json(j["targets"][targetId]);
+                    with_value(target.second->maximum, target.second->h_time_us.get_max()).to_json(j["targets"][targetId]);
                 }
 
                 target.second->h_time_us.to_json(j["targets"][targetId]);
@@ -451,13 +431,8 @@ void NetProbeMetricsBucket::to_json(json &j) const
         if (group_enabled(group::NetProbeMetrics::Quantiles)) {
             try {
                 if (!h_max_min && group_enabled(group::NetProbeMetrics::Counters)) {
-                    target.second->minimum.clear();
-                    target.second->maximum.clear();
-
-                    target.second->minimum += target.second->q_time_us.get_min();
-                    target.second->minimum.to_json(j["targets"][targetId]);
-                    target.second->maximum += target.second->q_time_us.get_max();
-                    target.second->maximum.to_json(j["targets"][targetId]);
+                    with_value(target.second->minimum, target.second->q_time_us.get_min()).to_json(j["targets"][targetId]);
+                    with_value(target.second->maximum, target.second->q_time_us.get_max()).to_json(j["targets"][targetId]);
                 }
                 target.second->q_time_us.to_json(j["targets"][targetId]);
                 target.second->q_response_size.to_json(j["targets"][targetId]);
