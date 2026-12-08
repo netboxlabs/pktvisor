@@ -67,6 +67,9 @@ struct Target {
     Quantile<uint64_t> q_tls_us;
     Quantile<uint64_t> q_ttfb_us;
     Quantile<uint64_t> q_response_size;
+    // Whether the bucket counted a DoH attempt for the target: dns_response_failures and top_rcodes are
+    // written for DoH targets only. Set whatever the metric groups, and kept by a merge.
+    bool doh{false};
 
     Target()
         : q_time_us(NET_PROBE_SCHEMA, {"response_quantiles_us"}, "Net Probe quantile in microseconds")
@@ -151,7 +154,8 @@ public:
 
     void process_filtered();
     void process_failure(ErrorType error, const std::string &target);
-    void process_attempts(bool deep, const std::string &target);
+    // Count an attempt; `doh` marks the target as a DoH test.
+    void process_attempts(bool deep, const std::string &target, bool doh = false);
     void new_transaction(bool deep, NetProbeTransaction xact);
     void process_netprobe_http(bool deep, const visor::http::HttpSample &sample, const std::string &target);
     void process_netprobe_doh(bool deep, uint16_t http_status, uint8_t rcode, bool parse_ok, uint64_t cert_expiry_epoch, const visor::http::HttpTimings &timings, const std::string &target);

@@ -1354,6 +1354,110 @@ TEST_CASE("NetProbe DoH http_response_phases group: quantiles absent when not en
     CHECK(!j["targets"]["doh-no-phases"].contains("response_tls_us"));
 }
 
+namespace {
+
+json json_of(const NetProbeMetricsBucket *bucket)
+{
+    json j;
+    bucket->to_json(j);
+    return j;
+}
+
+std::string prometheus_of(const NetProbeMetricsBucket *bucket)
+{
+    visor::PrometheusSerializer out;
+    bucket->to_prometheus(out, {});
+    return out.finalize();
+}
+
+opentelemetry::proto::metrics::v1::ScopeMetrics opentelemetry_of(const NetProbeMetricsBucket *bucket)
+{
+    opentelemetry::proto::metrics::v1::ScopeMetrics scope;
+    timespec start_ts{0, 0};
+    timespec end_ts{1, 0};
+    bucket->to_opentelemetry(scope, start_ts, end_ts, {});
+    return scope;
+}
+
+const visor::http::HttpTimings sample_timings{/*total_us*/ 1000, /*dns_us*/ 100, /*connect_us*/ 200, /*tls_us*/ 300, /*ttfb_us*/ 400};
+
+visor::http::HttpSample http_sample(uint16_t status, uint64_t cert_expiry_epoch = 0, uint8_t content_check = 0)
+{
+    visor::http::HttpSample s;
+    s.status = status;
+    s.status_ok = (status >= 200 && status < 400);
+    s.timings = sample_timings;
+    s.content_check = content_check;
+    s.cert_expiry_epoch = cert_expiry_epoch;
+    return s;
+}
+
+}
+
+TEST_CASE("counters: an HTTP target writes no DoH series", "[netprobe][doh][unit]")
+{
+    UnitFixture fx;
+    fx.manager()->process_netprobe_http_result(http_sample(200), "web", timespec{9000, 0});
+    fx.manager()->process_netprobe_http_failure(ErrorType::ConnectFailure, "web");
+    auto *bucket = fx.manager()->bucket(0);
+
+    auto j = json_of(bucket);
+    CHECK(!j["targets"]["web"].contains("dns_response_failures"));
+    CHECK(!j["targets"]["web"].contains("top_rcodes"));
+    CHECK(j["targets"]["web"]["connect_failures"] == 1);
+
+    auto s = prometheus_of(bucket);
+    CHECK(s.find("netprobe_dns_response_failures") == std::string::npos);
+    CHECK(s.find("netprobe_top_rcodes") == std::string::npos);
+
+    CHECK(visor::test::otel_gauge_sum(opentelemetry_of(bucket), "netprobe_dns_response_failures") == -1);
+}
+
+TEST_CASE("counters: a ping or TCP target writes no DoH series", "[netprobe][doh][unit]")
+{
+    UnitFixture fx;
+    fx.manager()->process_failure(ErrorType::Timeout, "gw");
+
+    auto j = json_of(fx.manager()->bucket(0));
+    CHECK(!j["targets"]["gw"].contains("dns_response_failures"));
+    CHECK(j["targets"]["gw"]["packets_timeout"] == 1);
+}
+
+TEST_CASE("counters: a DoH target still writes its DoH series", "[netprobe][doh][unit]")
+{
+    UnitFixture fx;
+    fx.manager()->process_netprobe_doh_result(200, 0, true, 0, sample_timings, "doh", timespec{9100, 0});
+    auto *bucket = fx.manager()->bucket(0);
+
+    auto j = json_of(bucket);
+    CHECK(j["targets"]["doh"]["dns_response_failures"] == 0);
+    CHECK(j["targets"]["doh"].contains("top_rcodes"));
+    CHECK(prometheus_of(bucket).find("netprobe_dns_response_failures{") != std::string::npos);
+    CHECK(visor::test::otel_gauge_sum(opentelemetry_of(bucket), "netprobe_dns_response_failures") == 0);
+}
+
+TEST_CASE("counters: a DoH target with only transport failures still writes dns_response_failures", "[netprobe][doh][unit]")
+{
+    UnitFixture fx;
+    fx.manager()->process_netprobe_doh_failure(ErrorType::ConnectFailure, "doh");
+
+    auto j = json_of(fx.manager()->bucket(0));
+    CHECK(j["targets"]["doh"]["dns_response_failures"] == 0);
+}
+
+TEST_CASE("counters: the DoH flag survives a merge", "[netprobe][doh][unit]")
+{
+    UnitFixture fx_a(2);
+    fx_a.manager()->process_netprobe_doh_failure(ErrorType::ConnectFailure, "doh");
+
+    UnitFixture fx_merged(2);
+    auto *merged = const_cast<NetProbeMetricsBucket *>(fx_merged.manager()->bucket(0));
+    merged->specialized_merge(*fx_a.manager()->bucket(0), visor::Metric::Aggregate::DEFAULT);
+
+    auto j = json_of(merged);
+    CHECK(j["targets"]["doh"]["dns_response_failures"] == 0);
+}
+
 TEST_CASE("Net Probe TCP tests", "[netprobe][tcp]")
 {
     // Requires external network (www.google.com:80) and only asserts

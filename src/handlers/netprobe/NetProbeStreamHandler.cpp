@@ -180,7 +180,8 @@ void NetProbeMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Me
 
     for (const auto &target : other._targets_metrics) {
         const auto &targetId = target.first;
-        get_or_create_target(targetId);
+        auto &t = get_or_create_target(targetId);
+        t.doh = t.doh || target.second->doh;
 
         if (group_enabled(group::NetProbeMetrics::Counters)) {
             _targets_metrics[targetId]->attempts += target.second->attempts;
@@ -248,8 +249,10 @@ void NetProbeMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::Lab
             target.second->http_status_failures.to_prometheus(ser, target_labels);
             target.second->content_failures.to_prometheus(ser, target_labels);
             target.second->top_status_codes.to_prometheus(ser, target_labels);
-            target.second->dns_response_failures.to_prometheus(ser, target_labels);
-            target.second->top_rcodes.to_prometheus(ser, target_labels);
+            if (target.second->doh) {
+                target.second->dns_response_failures.to_prometheus(ser, target_labels);
+                target.second->top_rcodes.to_prometheus(ser, target_labels);
+            }
             if (target.second->tls_cert_expiry_epoch != 0) {
                 target.second->tls_cert_expiry.clear();
                 target.second->tls_cert_expiry += target.second->tls_cert_expiry_epoch;
@@ -323,8 +326,10 @@ void NetProbeMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, t
             target.second->http_status_failures.to_opentelemetry(scope, start_ts, end_ts, target_labels);
             target.second->content_failures.to_opentelemetry(scope, start_ts, end_ts, target_labels);
             target.second->top_status_codes.to_opentelemetry(scope, start_ts, end_ts, target_labels);
-            target.second->dns_response_failures.to_opentelemetry(scope, start_ts, end_ts, target_labels);
-            target.second->top_rcodes.to_opentelemetry(scope, start_ts, end_ts, target_labels);
+            if (target.second->doh) {
+                target.second->dns_response_failures.to_opentelemetry(scope, start_ts, end_ts, target_labels);
+                target.second->top_rcodes.to_opentelemetry(scope, start_ts, end_ts, target_labels);
+            }
             if (target.second->tls_cert_expiry_epoch != 0) {
                 target.second->tls_cert_expiry.clear();
                 target.second->tls_cert_expiry += target.second->tls_cert_expiry_epoch;
@@ -399,8 +404,10 @@ void NetProbeMetricsBucket::to_json(json &j) const
             target.second->http_status_failures.to_json(j["targets"][targetId]);
             target.second->content_failures.to_json(j["targets"][targetId]);
             target.second->top_status_codes.to_json(j["targets"][targetId]);
-            target.second->dns_response_failures.to_json(j["targets"][targetId]);
-            target.second->top_rcodes.to_json(j["targets"][targetId]);
+            if (target.second->doh) {
+                target.second->dns_response_failures.to_json(j["targets"][targetId]);
+                target.second->top_rcodes.to_json(j["targets"][targetId]);
+            }
             if (target.second->tls_cert_expiry_epoch != 0) {
                 target.second->tls_cert_expiry.clear();
                 target.second->tls_cert_expiry += target.second->tls_cert_expiry_epoch;
@@ -504,10 +511,13 @@ bool NetProbeStreamHandler::_filtering([[maybe_unused]] pcpp::Packet *payload)
     return false;
 }
 
-void NetProbeMetricsBucket::process_attempts([[maybe_unused]] bool deep, const std::string &target)
+void NetProbeMetricsBucket::process_attempts([[maybe_unused]] bool deep, const std::string &target, bool doh)
 {
     std::unique_lock lock(_mutex);
-    get_or_create_target(target);
+    auto &t = get_or_create_target(target);
+    if (doh) {
+        t.doh = true;
+    }
     if (group_enabled(group::NetProbeMetrics::Counters)) {
         ++_targets_metrics[target]->attempts;
     }
@@ -736,7 +746,7 @@ void NetProbeMetricsBucket::process_netprobe_doh(bool deep, uint16_t http_status
 void NetProbeMetricsManager::process_netprobe_doh_result(uint16_t http_status, uint8_t rcode, bool parse_ok, uint64_t cert_expiry_epoch, const visor::http::HttpTimings &timings, const std::string &target, timespec stamp)
 {
     new_event(stamp);
-    live_bucket()->process_attempts(_deep_sampling_now, target);
+    live_bucket()->process_attempts(_deep_sampling_now, target, true);
     live_bucket()->process_netprobe_doh(_deep_sampling_now, http_status, rcode, parse_ok, cert_expiry_epoch, timings, target);
 }
 
@@ -745,7 +755,7 @@ void NetProbeMetricsManager::process_netprobe_doh_failure(ErrorType error, const
     timespec stamp;
     std::timespec_get(&stamp, TIME_UTC);
     new_event(stamp);
-    live_bucket()->process_attempts(_deep_sampling_now, target);
+    live_bucket()->process_attempts(_deep_sampling_now, target, true);
     live_bucket()->process_failure(error, target);
 }
 
