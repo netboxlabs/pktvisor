@@ -3,6 +3,13 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <random>
+#include <thread>
+#include <vector>
+
 using namespace visor;
 
 class TestMetricsBucket final : public AbstractMetricsBucket
@@ -822,4 +829,141 @@ TEST_CASE("Closed windows are merged by their start", "[metrics][abstract]")
 
     // A window no longer held is refused.
     CHECK_THROWS_AS(manager->closed_merge(nullptr, timespec{1, 0}), PeriodException);
+}
+
+namespace {
+template <typename M>
+using MetricRead = std::function<std::string(const M &)>;
+
+template <typename M>
+std::string json_of(const M &metric)
+{
+    json j;
+    metric.to_json(j);
+    return j.dump();
+}
+
+template <typename M>
+std::string prometheus_of(const M &metric)
+{
+    PrometheusSerializer ser;
+    metric.to_prometheus(ser, {});
+    return ser.finalize();
+}
+
+template <typename M>
+std::string opentelemetry_of(const M &metric)
+{
+    metrics::v1::ScopeMetrics scope;
+    timespec start{1, 0};
+    timespec end{2, 0};
+    metric.to_opentelemetry(scope, start, end, {});
+    return scope.SerializeAsString();
+}
+
+// Readers that hold a bucket's lock shared can read the same metric at once: a Prometheus scrape, an
+// OpenTelemetry export and a merge of the bucket into a window, say. Each round adds one value while no
+// reader runs, as a bucket's writer does, then the readers read the metric at once. Each read must match
+// the same read of a second metric that has the same values and is read alone. With fewer values than
+// the sketch keeps before it compacts (its k), both sketches keep every value, so the two match exactly.
+// Returns the number of reads that did not match.
+template <typename M>
+int reads_at_once_that_differ_once(const std::vector<MetricRead<M>> &reads)
+{
+    constexpr int rounds = 150;
+    static_assert(rounds < datasketches::kll_constants::DEFAULT_K);
+    M metric("root", {"test", "metric"}, "A test metric");
+    M alone("root", {"test", "metric"}, "A test metric");
+    std::mt19937_64 random(7);
+    std::uniform_int_distribution<uint64_t> values(1, 10'000'000);
+
+    std::atomic<int> started_round{0};
+    std::atomic<int> reads_done{0};
+    std::atomic<int> different{0};
+    std::vector<std::string> expected(reads.size());
+    std::vector<std::thread> readers;
+    for (size_t r = 0; r < reads.size(); ++r) {
+        readers.emplace_back([&, r] {
+            for (int round = 1; round <= rounds; ++round) {
+                while (started_round.load() < round) {
+                    std::this_thread::yield();
+                }
+                if (reads[r](metric) != expected[r]) {
+                    ++different;
+                }
+                ++reads_done;
+            }
+        });
+    }
+    for (int round = 1; round <= rounds; ++round) {
+        const auto value = values(random);
+        metric.update(value);
+        alone.update(value);
+        for (size_t r = 0; r < reads.size(); ++r) {
+            expected[r] = reads[r](alone);
+        }
+        started_round = round;
+        while (reads_done.load() < round * static_cast<int>(reads.size())) {
+            std::this_thread::yield();
+        }
+    }
+    for (auto &reader : readers) {
+        reader.join();
+    }
+    return different;
+}
+
+template <typename M>
+int reads_at_once_that_differ(const std::vector<MetricRead<M>> &reads)
+{
+    int different = 0;
+    for (int pass = 0; pass < 5; ++pass) {
+        different += reads_at_once_that_differ_once(reads);
+    }
+    return different;
+}
+}
+
+TEST_CASE("Sketch metrics read by several readers at once", "[metrics][histogram][quantile][threads]")
+{
+    // A sketch sorts its newest values and builds a sorted view the first time it is read after an
+    // update, even in a const read. A merge reads the metric too. Each reader's metric to merge into is
+    // built before the round starts: building one takes long enough that the other readers would have
+    // sorted the values before the merge reads them.
+    SECTION("Histogram")
+    {
+        using H = Histogram<uint64_t>;
+        std::vector<MetricRead<H>> reads{
+            json_of<H>,
+            prometheus_of<H>,
+            opentelemetry_of<H>,
+            [](const H &metric) {
+                thread_local auto merged = std::make_unique<H>("root", std::initializer_list<std::string>{"test", "metric"}, "A test metric");
+                merged->merge(metric);
+                auto out = json_of(*merged);
+                merged = std::make_unique<H>("root", std::initializer_list<std::string>{"test", "metric"}, "A test metric");
+                return out;
+            },
+        };
+        CHECK(reads_at_once_that_differ(reads) == 0);
+    }
+
+    SECTION("Quantile")
+    {
+        using Q = Quantile<uint64_t>;
+        std::vector<MetricRead<Q>> reads{
+            json_of<Q>,
+            prometheus_of<Q>,
+            opentelemetry_of<Q>,
+            [](const Q &metric) { return std::to_string(metric.get_quantile(0.9)); },
+            [](const Q &metric) {
+                thread_local auto merged = std::make_unique<Q>("root", std::initializer_list<std::string>{"test", "metric"}, "A test metric");
+                merged->merge(metric, Metric::Aggregate::DEFAULT);
+                auto out = json_of(*merged);
+                merged = std::make_unique<Q>("root", std::initializer_list<std::string>{"test", "metric"}, "A test metric");
+                return out;
+            },
+        };
+        CHECK(reads_at_once_that_differ(reads) == 0);
+    }
 }

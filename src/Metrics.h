@@ -28,6 +28,7 @@
 #include <array>
 #include <chrono>
 #include <math.h>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <shared_mutex>
@@ -87,6 +88,11 @@ static constexpr std::array<QuantileSpec, 4> QUANTILES{{
     {0.99, "p99", "0.99"},
 }};
 
+// The first read of a kll sketch after an update or a merge into it sorts its newest values in place and
+// builds a sorted view of them, even in a const read (get_quantile, get_PMF, get_CDF). Readers that hold a
+// bucket's lock shared can run at once, so Histogram and Quantile hold their _read_mutex for each such
+// read, and a merge holds the other metric's _read_mutex while it reads that metric. get_quantiles takes
+// no lock: its caller holds the metric's _read_mutex, or has the metric to itself.
 template <typename T>
 static inline std::vector<T> get_quantiles(const datasketches::kll_sketch<T> &quantile)
 {
@@ -216,7 +222,9 @@ public:
 /**
  * A Histogram metric class which knows how to render its output into buckets
  *
- * NOTE: intentionally _not_ thread safe; it should be protected by a mutex
+ * NOTE: updates and merges into it are _not_ thread safe; they should hold a mutex exclusively.
+ * Reads of its sketch, and merges that read it, may run at once: each holds _read_mutex. get_n, get_min
+ * and get_max read nothing that a read changes.
  */
 template <typename T>
 class Histogram final : public Metric
@@ -235,6 +243,7 @@ class Histogram final : public Metric
         return {boundaries, std::distance(boundaries.begin(), itr)};
     }
     datasketches::kll_sketch<T> _sketch;
+    mutable std::mutex _read_mutex;
 
 public:
     Histogram(std::string schema_key, std::initializer_list<std::string> names, std::string desc)
@@ -254,6 +263,7 @@ public:
 
     void merge(const Histogram &other)
     {
+        std::lock_guard lock(other._read_mutex);
         _sketch.merge(other._sketch);
     }
 
@@ -275,6 +285,7 @@ public:
     // Metric
     void to_json(json &j) const override
     {
+        std::lock_guard lock(_read_mutex);
         if (_sketch.is_empty()) {
             return;
         }
@@ -295,6 +306,7 @@ public:
 
     void to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels = {}) const override
     {
+        std::lock_guard lock(_read_mutex);
         if (_sketch.is_empty()) {
             return;
         }
@@ -321,6 +333,7 @@ public:
 
     void to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start, timespec &end, LabelMap add_labels = {}) const override
     {
+        std::lock_guard lock(_read_mutex);
         if (_sketch.is_empty()) {
             return;
         }
@@ -356,13 +369,16 @@ public:
 /**
  * A Quantile metric class which knows how to render its output into p50, p90, p95, p99
  *
- * NOTE: intentionally _not_ thread safe; it should be protected by a mutex
+ * NOTE: updates and merges into it are _not_ thread safe; they should hold a mutex exclusively.
+ * Reads of its sketch, and merges that read it, may run at once: each holds _read_mutex. get_n, get_min
+ * and get_max read nothing that a read changes.
  */
 template <typename T>
 class Quantile final : public Metric
 {
     datasketches::kll_sketch<T> _quantile;
     std::vector<T> _quantiles_sum;
+    mutable std::mutex _read_mutex;
 
 public:
     Quantile(std::string schema_key, std::initializer_list<std::string> names, std::string desc)
@@ -382,6 +398,7 @@ public:
 
     void merge(const Quantile &other, Aggregate agg_operator)
     {
+        std::lock_guard lock(other._read_mutex);
         if (agg_operator == Aggregate::SUM && !_quantile.is_empty()) {
             if (other._quantile.is_empty()) {
                 return;
@@ -405,6 +422,7 @@ public:
 
     auto get_quantile(double p) const
     {
+        std::lock_guard lock(_read_mutex);
         return _quantile.get_quantile(p);
     }
 
@@ -421,6 +439,7 @@ public:
     // Metric
     void to_json(json &j) const override
     {
+        std::lock_guard lock(_read_mutex);
         if (_quantile.is_empty()) {
             return;
         }
@@ -441,6 +460,7 @@ public:
 
     void to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels = {}) const override
     {
+        std::lock_guard lock(_read_mutex);
         if (_quantile.is_empty()) {
             return;
         }
@@ -466,6 +486,7 @@ public:
 
     void to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start, timespec &end, LabelMap add_labels = {}) const override
     {
+        std::lock_guard lock(_read_mutex);
         if (_quantile.is_empty()) {
             return;
         }
