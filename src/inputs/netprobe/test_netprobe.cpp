@@ -1693,6 +1693,60 @@ TEST_CASE("NetProbe DoH e2e: malformed DNS response body is a DNS failure (not a
     CHECK(tgt["dns_response_failures"].get<int>() >= 1);
 }
 
+TEST_CASE("NetProbe DoH e2e: a response echoing the question in another class is a DNS failure", "[netprobe][doh][e2e]")
+{
+    httplib::Server svr;
+    std::string body = make_doh_response();
+    // the question starts after the 12-byte header: its name, then QTYPE, then QCLASS, set here to CH (3)
+    size_t qclass = 12;
+    while (static_cast<uint8_t>(body.at(qclass)) != 0) {
+        qclass += 1 + static_cast<uint8_t>(body.at(qclass));
+    }
+    qclass += 3;
+    REQUIRE(body.size() > qclass + 1);
+    body[qclass] = 0x00;
+    body[qclass + 1] = 0x03;
+    svr.Post("/dns-query", [&](const httplib::Request &, httplib::Response &res) {
+        res.set_content(body, "application/dns-message");
+    });
+    int port = svr.bind_to_any_port("127.0.0.1");
+    REQUIRE(port > 0);
+    std::thread server_thread([&svr] { svr.listen_after_bind(); });
+    ServerGuard guard{svr, server_thread};
+    svr.wait_until_ready();
+
+    std::string url = "http://127.0.0.1:" + std::to_string(port) + "/dns-query";
+    NetProbeInputStream stream{"netprobe-doh-e2e-qclass"};
+    stream.config_set("test_type", "doh");
+    stream.config_set("qname", std::string("example.com"));
+    stream.config_set<uint64_t>("interval_msec", 200);
+    stream.config_set<uint64_t>("timeout_msec", 150);
+    auto targets = std::make_shared<visor::Configurable>();
+    auto target = std::make_shared<visor::Configurable>();
+    target->config_set("target", url);
+    targets->config_set<std::shared_ptr<visor::Configurable>>("doh_target", target);
+    stream.config_set<std::shared_ptr<visor::Configurable>>("targets", targets);
+
+    visor::Config c;
+    c.config_set<uint64_t>("num_periods", 1);
+    auto *proxy = stream.add_event_proxy(c);
+    NetProbeStreamHandler handler{"netprobe-doh-e2e-qclass", proxy, &c};
+
+    handler.start();
+    stream.start();
+    std::this_thread::sleep_for(750ms);
+    stream.stop();
+    handler.stop();
+
+    json j;
+    handler.metrics()->bucket(0)->to_json(j);
+    REQUIRE(j["targets"].contains("doh_target"));
+    auto &tgt = j["targets"]["doh_target"];
+    CHECK(tgt["attempts"].get<int>() >= 1);
+    CHECK(tgt["successes"].get<int>() == 0);
+    CHECK(tgt["dns_response_failures"].get<int>() >= 1);
+}
+
 TEST_CASE("NetProbe DoH e2e: response declaring more answers than present is a DNS failure", "[netprobe][doh][e2e]")
 {
     // NOERROR with a valid echoed question, but the header declares more answers than the body
@@ -3001,9 +3055,10 @@ namespace {
 // What a stub resolver sends back for a query: the datagrams, in order.
 using DnsResponder = std::function<std::vector<std::string>(const std::string &query)>;
 
-// The reply to `query`: its transaction ID, its question (or `name` in its place), `rcode`, and an A record when
-// `answer`. Empty when the query has no question.
-std::string dns_reply(const std::string &query, uint8_t rcode = 0, bool answer = true, std::optional<std::string> name = std::nullopt)
+// The reply to `query`: its transaction ID, its question (or `name` in its place) in `qclass`, `rcode`, and an A
+// record when `answer`. Empty when the query has no question.
+std::string dns_reply(const std::string &query, uint8_t rcode = 0, bool answer = true, std::optional<std::string> name = std::nullopt,
+    pcpp::DnsClass qclass = pcpp::DNS_CLASS_IN)
 {
     // a detached pcpp::DnsLayer owns its buffer and delete[]s it
     auto buf = std::make_unique<uint8_t[]>(query.size());
@@ -3019,7 +3074,7 @@ std::string dns_reply(const std::string &query, uint8_t rcode = 0, bool answer =
     r.getDnsHeader()->recursionDesired = 1;
     r.getDnsHeader()->recursionAvailable = 1;
     r.getDnsHeader()->responseCode = rcode;
-    r.addQuery(qname, question->getDnsType(), pcpp::DNS_CLASS_IN);
+    r.addQuery(qname, question->getDnsType(), qclass);
     if (answer) {
         pcpp::IPv4DnsResourceData address(std::string("192.0.2.1"));
         r.addAnswer(qname, pcpp::DNS_TYPE_A, pcpp::DNS_CLASS_IN, 60, &address);
@@ -3323,6 +3378,15 @@ TEST_CASE("dns probe: a reply to another question is ignored, so the attempt tim
 {
     DnsProbeSetup setup;
     setup.respond = [](const std::string &q) { return std::vector<std::string>{dns_reply(q, 0, true, std::string("example.net"))}; };
+    auto run = run_dns_probe(setup);
+    CHECK(run.events == each_attempt({"Q", "Ftimeout"}));
+    check_closed(run);
+}
+
+TEST_CASE("dns probe: a reply to the question in another class is ignored, so the attempt times out", "[netprobe][dns]")
+{
+    DnsProbeSetup setup;
+    setup.respond = [](const std::string &q) { return std::vector<std::string>{dns_reply(q, 0, true, std::nullopt, pcpp::DNS_CLASS_CH)}; };
     auto run = run_dns_probe(setup);
     CHECK(run.events == each_attempt({"Q", "Ftimeout"}));
     check_closed(run);

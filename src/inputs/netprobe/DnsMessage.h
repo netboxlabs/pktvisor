@@ -24,7 +24,7 @@ std::string dns_wire_qname(const std::string &qname);
 // Empty when pcpp cannot encode the name.
 std::string build_dns_query(const std::string &wire_qname, uint16_t qtype_code);
 
-// Whether the response's first question is wire_qname, in any case, and qtype_code.
+// Whether the response's first question is wire_qname, in any case, with qtype_code and class IN.
 bool dns_question_matches(const pcpp::DnsLayer &dns, const std::string &wire_qname, uint16_t qtype_code);
 
 // Whether every answer and authority record the header declares parsed. pcpp stops at the first record

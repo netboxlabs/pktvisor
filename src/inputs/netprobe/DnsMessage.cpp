@@ -49,7 +49,8 @@ std::string build_dns_query(const std::string &wire_qname, uint16_t qtype_code)
 bool dns_question_matches(const pcpp::DnsLayer &dns, const std::string &wire_qname, uint16_t qtype_code)
 {
     auto *query = dns.getFirstQuery();
-    return query && static_cast<uint16_t>(query->getDnsType()) == qtype_code && iequals(query->getName(), wire_qname);
+    return query && static_cast<uint16_t>(query->getDnsType()) == qtype_code && query->getDnsClass() == pcpp::DNS_CLASS_IN
+        && iequals(query->getName(), wire_qname);
 }
 
 bool dns_response_fully_parsed(const pcpp::DnsLayer &dns)
