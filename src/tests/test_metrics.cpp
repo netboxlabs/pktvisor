@@ -1,21 +1,17 @@
 #include "AbstractMetricsManager.h"
 #include "tests/hangs_behind_events.h"
 
-#include <atomic>
-#include <chrono>
-#include <future>
-#include <map>
-#include <string>
-#include <thread>
-#include <vector>
-
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <functional>
+#include <future>
+#include <map>
 #include <memory>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
