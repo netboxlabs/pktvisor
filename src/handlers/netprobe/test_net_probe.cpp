@@ -3,8 +3,11 @@
 #include <catch2/catch_test_visor.hpp>
 #include <catch2/otel_helpers.hpp>
 
+#include <atomic>
+#include <functional>
 #include <set>
 #include <sstream>
+#include <thread>
 
 #ifdef __GNUC__
 #pragma GCC diagnostic push
@@ -66,13 +69,16 @@ struct QuantilesFixture {
     visor::InputEventProxy *proxy;
     std::unique_ptr<NetProbeStreamHandler> handler;
 
-    explicit QuantilesFixture(const std::string &name, uint64_t num_periods = 1)
+    explicit QuantilesFixture(const std::string &name, uint64_t num_periods = 1, const visor::Configurable::StringList &disable = {})
         : stream(name)
     {
         c.config_set<uint64_t>("num_periods", num_periods);
         proxy = stream.add_event_proxy(c);
         handler = std::make_unique<NetProbeStreamHandler>(name, proxy, &c);
         handler->config_set<visor::Configurable::StringList>("enable", {"quantiles"});
+        if (!disable.empty()) {
+            handler->config_set<visor::Configurable::StringList>("disable", disable);
+        }
         handler->start();
     }
 
@@ -1163,6 +1169,90 @@ TEST_CASE("NetProbe HTTP tls_cert_expiry_epoch_sec: latest non-zero wins, zero s
     json j3;
     fx.manager()->bucket(0)->to_json(j3);
     CHECK(j3["targets"]["t1"]["tls_cert_expiry_epoch_sec"] == 1700000000);
+}
+
+// Feeds 50 HTTPS targets, reads the bucket once alone, then from four threads at once: a Prometheus
+// scrape, an OpenTelemetry export and two JSON reads hold the bucket's lock shared, so they can run at
+// the same time. Returns how many of the reads at once differ from the read alone.
+namespace {
+int reads_at_once_that_differ(NetProbeMetricsManager *manager)
+{
+    timespec stamp{9100, 0};
+    auto make_sample = [](uint64_t total_us) {
+        visor::http::HttpSample s;
+        s.status = 200;
+        s.status_ok = true;
+        s.cert_expiry_epoch = 1786795200;
+        s.timings = visor::http::HttpTimings{total_us, 10, 20, 0, 40};
+        return s;
+    };
+    for (int i = 0; i < 50; ++i) {
+        auto target = "t" + std::to_string(i);
+        manager->process_netprobe_http_result(make_sample(100), target, stamp);
+        manager->process_netprobe_http_result(make_sample(300), target, stamp);
+    }
+    const auto *bucket = manager->bucket(0);
+
+    timespec start_ts{9100, 0};
+    timespec end_ts{9101, 0};
+    std::function<std::string()> json_once = [bucket] {
+        json j;
+        bucket->to_json(j);
+        return j.dump();
+    };
+    std::function<std::string()> prometheus_once = [bucket] {
+        visor::PrometheusSerializer out;
+        bucket->to_prometheus(out, {});
+        return out.finalize();
+    };
+    std::function<std::string()> opentelemetry_once = [bucket, start_ts, end_ts]() mutable {
+        opentelemetry::proto::metrics::v1::ScopeMetrics scope;
+        bucket->to_opentelemetry(scope, start_ts, end_ts, {});
+        return scope.SerializeAsString();
+    };
+
+    // Read once alone first. This also builds each sketch's sorted view, which a read builds lazily.
+    const auto json_alone = json_once();
+    const auto prometheus_alone = prometheus_once();
+    const auto opentelemetry_alone = opentelemetry_once();
+    auto t0 = json::parse(json_alone)["targets"]["t0"];
+    REQUIRE(t0["tls_cert_expiry_epoch_sec"] == 1786795200);
+    REQUIRE(t0["response_min_us"] == 100);
+    REQUIRE(t0["response_max_us"] == 300);
+
+    std::atomic<int> different{0};
+    auto read = [&different](const std::function<std::string()> &once, const std::string &alone) {
+        for (int n = 0; n < 300; ++n) {
+            if (once() != alone) {
+                ++different;
+            }
+        }
+    };
+    std::thread json_reader(read, json_once, json_alone);
+    std::thread prometheus_reader(read, prometheus_once, prometheus_alone);
+    std::thread opentelemetry_reader(read, opentelemetry_once, opentelemetry_alone);
+    std::thread second_json_reader(read, json_once, json_alone);
+    json_reader.join();
+    prometheus_reader.join();
+    opentelemetry_reader.join();
+    second_json_reader.join();
+    return different;
+}
+}
+
+TEST_CASE("NetProbe serialisers that run at once write the same output as one alone", "[netprobe][http][unit]")
+{
+    // The certificate expiry and the response min and max are values computed while serialising.
+    SECTION("min and max from histograms")
+    {
+        UnitFixture fx;
+        CHECK(reads_at_once_that_differ(fx.manager()) == 0);
+    }
+    SECTION("min and max from quantiles")
+    {
+        QuantilesFixture fx("netprobe-unit", 1, {"histograms"});
+        CHECK(reads_at_once_that_differ(fx.manager()) == 0);
+    }
 }
 
 TEST_CASE("NetProbe HTTP response_size_bytes: quantiles present when enabled", "[netprobe][http][unit]")
