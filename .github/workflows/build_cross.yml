@@ -118,7 +118,8 @@ jobs:
           # OpenSSL gets no LDFLAGS: its Configure turns thread support off when
           # LDFLAGS has -static, and pktvisor uses OpenSSL from several threads.
           # Other packages keep -static, so configure test programs still run on
-          # the x86_64 runner, which has no musl loader.
+          # the x86_64 runner, which has no musl loader. Keep the openssl line
+          # after the LDFLAGS line: the later line wins.
 
       # Bump the key prefix whenever the host profile changes. The profile changes
       # how packages are built but not their package_id, so a restored cache would
