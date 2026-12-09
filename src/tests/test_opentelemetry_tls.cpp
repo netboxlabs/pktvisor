@@ -244,6 +244,17 @@ TEST_CASE("An OpenTelemetry exporter set up for TLS refuses files it cannot use"
         config.tls_ca = pki.write("not-a-ca.pem", "not a certificate\n");
         CHECK_THROWS_WITH(OpenTelemetry(config), ContainsSubstring("not-a-ca.pem"));
     }
+    SECTION("a CA file with only a revocation list in it")
+    {
+        config.tls_ca = pki.write_crl("crl.pem");
+        CHECK_THROWS_WITH(OpenTelemetry(config), ContainsSubstring("crl.pem"));
+    }
+    SECTION("a client certificate with a key of another type")
+    {
+        config.tls_cert = exporter.cert;
+        config.tls_key = pki.write_rsa_key("rsa-key.pem");
+        CHECK_THROWS_WITH(OpenTelemetry(config), ContainsSubstring("rsa-key.pem"));
+    }
     SECTION("a client certificate that does not exist")
     {
         config.tls_cert = pki.path("missing-cert.pem");

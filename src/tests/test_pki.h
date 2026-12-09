@@ -39,6 +39,14 @@ class TestPki
         {
             BIO_free_all(bio);
         }
+        void operator()(X509_CRL *crl) const
+        {
+            X509_CRL_free(crl);
+        }
+        void operator()(ASN1_TIME *time) const
+        {
+            ASN1_TIME_free(time);
+        }
     };
     using Key = std::unique_ptr<EVP_PKEY, Free>;
     using Cert = std::unique_ptr<X509, Free>;
@@ -144,6 +152,33 @@ public:
     std::string write(const std::string &name, const std::string &content) const
     {
         std::ofstream(_dir / name) << content;
+        return path(name);
+    }
+
+    // an RSA key, where the CA issues EC ones, and its path
+    std::string write_rsa_key(const std::string &name) const
+    {
+        Key key(EVP_PKEY_Q_keygen(nullptr, nullptr, "RSA", static_cast<size_t>(2048)));
+        check(key != nullptr, "cannot make an RSA key");
+        write_key(_dir / name, key.get());
+        return path(name);
+    }
+
+    // a revocation list the CA signs, which holds no certificate, and its path
+    std::string write_crl(const std::string &name) const
+    {
+        std::unique_ptr<X509_CRL, Free> crl(X509_CRL_new());
+        std::unique_ptr<ASN1_TIME, Free> time(ASN1_TIME_new());
+        check(crl && time, "cannot make a revocation list");
+        X509_CRL_set_version(crl.get(), 1);
+        X509_CRL_set_issuer_name(crl.get(), X509_get_subject_name(_ca_cert.get()));
+        X509_gmtime_adj(time.get(), 0);
+        X509_CRL_set1_lastUpdate(crl.get(), time.get());
+        X509_gmtime_adj(time.get(), 86400);
+        X509_CRL_set1_nextUpdate(crl.get(), time.get());
+        check(X509_CRL_sign(crl.get(), _ca_key.get(), EVP_sha256()) > 0, "cannot sign the revocation list");
+        std::unique_ptr<BIO, Free> bio(BIO_new_file((_dir / name).string().c_str(), "w"));
+        check(bio && PEM_write_bio_X509_CRL(bio.get(), crl.get()) == 1, "cannot write the revocation list");
         return path(name);
     }
 

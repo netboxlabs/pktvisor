@@ -71,18 +71,29 @@ class OpenTelemetry
             throw std::runtime_error("OpenTelemetry TLS takes both a client certificate and its key, or neither");
         }
         auto client = std::make_unique<httplib::SSLClient>(config.endpoint, port, config.tls_cert, config.tls_key);
-        if (!client->is_valid()) {
+        // loading a key checks it against the certificate only when both are of one type, so check it here too
+        if (!client->is_valid() || (!config.tls_cert.empty() && SSL_CTX_check_private_key(static_cast<SSL_CTX *>(client->tls_context())) != 1)) {
             ERR_clear_error();
             throw std::runtime_error(fmt::format("OpenTelemetry TLS cannot use the client certificate {} with the key {}", config.tls_cert, config.tls_key));
         }
         if (!config.tls_ca.empty()) {
-            if (SSL_CTX_load_verify_locations(static_cast<SSL_CTX *>(client->tls_context()), config.tls_ca.c_str(), nullptr) != 1) {
+            auto ctx = static_cast<SSL_CTX *>(client->tls_context());
+            // a file holding only revocation lists loads, but trusts nothing
+            if (SSL_CTX_load_verify_locations(ctx, config.tls_ca.c_str(), nullptr) != 1 || !has_certificate(SSL_CTX_get_cert_store(ctx))) {
                 ERR_clear_error();
                 throw std::runtime_error(fmt::format("OpenTelemetry TLS cannot load CA certificates from {}", config.tls_ca));
             }
             client->enable_system_ca(false);
         }
         return client;
+    }
+
+    static bool has_certificate(X509_STORE *store)
+    {
+        auto certs = X509_STORE_get1_all_certs(store);
+        auto count = certs ? sk_X509_num(certs) : 0;
+        sk_X509_pop_free(certs, X509_free);
+        return count > 0;
     }
 
 public:
