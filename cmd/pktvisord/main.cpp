@@ -635,8 +635,18 @@ int main(int argc, char *argv[])
     if (options.otel_setup.otel_support) {
         otel_config.enable = true;
         if (options.otel_setup.tls_support) {
+            // an empty file name, such as a template's unset variable, would otherwise mean the system's CAs or no
+            // client certificate
+            for (const auto &[setting, file] : {std::pair{"--otel-tls-ca (otel_tls_ca)", &options.otel_setup.tls_ca},
+                     std::pair{"--otel-tls-cert (otel_tls_cert)", &options.otel_setup.tls_cert},
+                     std::pair{"--otel-tls-key (otel_tls_key)", &options.otel_setup.tls_key}}) {
+                if (file->has_value() && file->value().empty()) {
+                    logger->error("{} is empty: give a file, or leave it out", setting);
+                    exit(EXIT_FAILURE);
+                }
+            }
             if (options.otel_setup.tls_key.has_value() != options.otel_setup.tls_cert.has_value()) {
-                logger->error("--otel-tls-cert and --otel-tls-key go together: give both or neither");
+                logger->error("--otel-tls-cert and --otel-tls-key (otel_tls_cert and otel_tls_key) go together: give both or neither");
                 exit(EXIT_FAILURE);
             }
             otel_config.tls = true;
@@ -646,7 +656,7 @@ int main(int argc, char *argv[])
             logger->info("Enabling OTEL TLS, trusting {}{}", otel_config.tls_ca.empty() ? "the system's CAs" : otel_config.tls_ca,
                 otel_config.tls_cert.empty() ? "" : fmt::format(", with client cert {} and key {}", otel_config.tls_cert, otel_config.tls_key));
         } else if (options.otel_setup.tls_ca.has_value() || options.otel_setup.tls_cert.has_value() || options.otel_setup.tls_key.has_value()) {
-            logger->warn("--otel-tls-ca, --otel-tls-cert and --otel-tls-key do nothing without --otel-tls: pushing without TLS");
+            logger->warn("--otel-tls-ca, --otel-tls-cert and --otel-tls-key (otel_tls_ca, otel_tls_cert and otel_tls_key) do nothing without --otel-tls (otel_tls): pushing without TLS");
         }
         otel_config.path = options.otel_setup.path.value();
         otel_config.endpoint = options.otel_setup.host.value();
