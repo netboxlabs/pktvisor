@@ -1,8 +1,10 @@
 #include "OpenTelemetry.h"
 #include "test_pki.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -65,6 +67,51 @@ public:
     {
         std::unique_lock lock(_mutex);
         return _pushed.wait_for(lock, timeout, [this] { return _pushes > 0; });
+    }
+};
+
+// A collector whose kernel takes the connection but which never accepts it, so it never answers a TLS handshake.
+class UnansweredListener
+{
+    socket_t _sock{INVALID_SOCKET};
+    int _port{0};
+
+public:
+    UnansweredListener()
+    {
+        _sock = ::socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE(_sock != INVALID_SOCKET);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE(::bind(_sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+        REQUIRE(::listen(_sock, 8) == 0);
+        socklen_t len = sizeof(addr);
+        REQUIRE(::getsockname(_sock, reinterpret_cast<sockaddr *>(&addr), &len) == 0);
+        _port = ntohs(addr.sin_port);
+    }
+
+    ~UnansweredListener()
+    {
+        close();
+    }
+
+    // Closing the listener resets the connection it never accepted, which ends a handshake still waiting on it.
+    void close()
+    {
+        if (_sock != INVALID_SOCKET) {
+#ifdef _WIN32
+            closesocket(_sock);
+#else
+            ::close(_sock);
+#endif
+            _sock = INVALID_SOCKET;
+        }
+    }
+
+    int port() const
+    {
+        return _port;
     }
 };
 
@@ -138,6 +185,44 @@ TEST_CASE("An OpenTelemetry exporter set up for TLS pushes nothing to a collecto
         otel->OnInterval(add_metric);
         CHECK_FALSE(collector.pushed_within(TWO_PUSHES));
     }
+}
+
+// The destructor cannot stop a push that is still connecting, and with TLS the handshake is part of connecting.
+TEST_CASE("An OpenTelemetry exporter destroyed during a TLS handshake the collector never answers returns within 8 seconds", "[opentelemetry][tls][threads]")
+{
+    TestPki pki;
+    UnansweredListener listener;
+    OtelConfig config;
+    config.endpoint = "127.0.0.1";
+    config.port_number = static_cast<uint32_t>(listener.port());
+    config.interval_sec = 1;
+    config.tls = true;
+    config.tls_ca = pki.ca();
+    auto otel = std::make_unique<OpenTelemetry>(config);
+    std::promise<void> collected;
+    std::atomic<bool> first{true};
+    otel->OnInterval([&first, &collected](metrics::v1::ResourceMetrics &resource) {
+        if (first.exchange(false)) {
+            collected.set_value();
+        }
+        return add_metric(resource);
+    });
+    collected.get_future().wait();
+    // time for the push to connect and send its first handshake message
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    auto destroyed = std::make_shared<std::atomic<bool>>(false);
+    std::thread destroyer([&otel, destroyed] {
+        otel.reset();
+        *destroyed = true;
+    });
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (!*destroyed && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(*destroyed);
+    // an exporter that waits for the handshake longer returns once the connection is reset
+    listener.close();
+    destroyer.join();
 }
 
 TEST_CASE("An OpenTelemetry exporter set up for TLS refuses files it cannot use", "[opentelemetry][tls]")

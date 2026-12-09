@@ -41,7 +41,7 @@ TEST_CASE("An OpenTelemetry exporter waits for the collection in progress when d
 namespace {
 
 // A collector that receives pushes and does not answer them until told to: a push to it waits for its answer for up
-// to 300 seconds.
+// to 30 seconds.
 class SilentCollector
 {
     httplib::Server _server;

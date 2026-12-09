@@ -89,6 +89,14 @@ public:
     OpenTelemetry(const OtelConfig &config)
         : _client(make_client(config))
     {
+        // Stopping the client cannot end a push that is still connecting, and with TLS the handshake is part of
+        // connecting, so the destructor waits for it: 5 seconds outlasts two lost SYNs or a lost handshake packet.
+        // Stopping does end a write or a read at once, so those can wait longer: through a packet lost twice, and for
+        // a collector that answers only once its own export, retried once, is done. That keeps a push well within the
+        // minute a closed window waits to be pushed. httplib's defaults are 300 seconds to connect and to read.
+        _client->set_connection_timeout(5);
+        _client->set_write_timeout(10);
+        _client->set_read_timeout(30);
         _resource = _request.add_resource_metrics();
         static timer timer_thread{std::chrono::seconds(config.interval_sec)};
         auto path = config.path;
@@ -113,9 +121,10 @@ public:
     {
         _timer_handle->cancel();
         _stopping = true;
-        // A push waits up to 300 seconds for the collector to answer. Stopping the client ends the push in progress,
+        // A push waits up to 30 seconds for the collector to answer. Stopping the client ends the push in progress,
         // but not one that a tick past the _stopping check starts after it, so stop it until the tick is done. A push
-        // that is still connecting holds the client until its connection is made or times out, so this waits for it.
+        // that is still connecting holds the client until its connection is made or times out after 5 seconds, so this
+        // waits for it.
         _client->stop();
         while (!_tick_guard.try_cancel_for(std::chrono::milliseconds(50))) {
             _client->stop();
