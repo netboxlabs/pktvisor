@@ -178,7 +178,8 @@ public:
         // waits for the collector's close_notify up to the read timeout. Stopping ends a write or a wait for the answer
         // at once. 10 seconds covers a packet lost twice, and is how long OpenTelemetry SDKs wait for a whole export by
         // default, so collectors answer within it. A push stays well within the minute a closed window waits to be
-        // pushed. The DNS lookup has no timeout. httplib's defaults are 300 seconds to connect and to read.
+        // pushed. The DNS lookup has no timeout, and each of these bounds one wait, so a collector that sends a little at
+        // a time holds a push longer. httplib's defaults are 300 seconds to connect and to read.
         _client->set_connection_timeout(5);
         _client->set_write_timeout(10);
         _client->set_read_timeout(10);
