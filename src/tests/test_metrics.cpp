@@ -763,6 +763,28 @@ TEST_CASE("Cancelling a guarded callback waits for the call in progress", "[metr
     CHECK(finished_when_cancelled);
 }
 
+TEST_CASE("A guarded callback's cancel can give up while the call is in progress", "[metrics][rate][threads]")
+{
+    CallbackGuard guard;
+    int calls = 0;
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto call = guard.wrap([&calls, &entered, released = release.get_future().share()] {
+        if (++calls == 1) {
+            entered.set_value();
+            released.wait();
+        }
+    });
+    std::thread timer_thread(call);
+    entered.get_future().wait();
+    CHECK_FALSE(guard.try_cancel_for(std::chrono::milliseconds(50)));
+    release.set_value();
+    timer_thread.join();
+    CHECK(guard.try_cancel_for(std::chrono::milliseconds(50)));
+    call();
+    CHECK(calls == 1);
+}
+
 static std::string otel_attribute(const metrics::v1::NumberDataPoint &point, const std::string &key)
 {
     for (const auto &attribute : point.attributes()) {

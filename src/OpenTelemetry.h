@@ -83,10 +83,13 @@ public:
     {
         _timer_handle->cancel();
         _stopping = true;
-        // end a push that waits for the collector to answer, for up to 300 seconds. One still connecting holds the
-        // client until its connection is made or times out, so this waits for it
+        // A push waits up to 300 seconds for the collector to answer. Stopping the client ends the push in progress,
+        // but not one that a tick past the _stopping check starts after it, so stop it until the tick is done. A push
+        // that is still connecting holds the client until its connection is made or times out, so this waits for it.
         _client->stop();
-        _tick_guard.cancel();
+        while (!_tick_guard.try_cancel_for(std::chrono::milliseconds(50))) {
+            _client->stop();
+        }
         _resource->clear_resource();
         _resource = nullptr;
     }

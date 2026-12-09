@@ -166,3 +166,29 @@ TEST_CASE("An OpenTelemetry exporter destroyed during a collection starts no pus
     releaser.join();
     destroyer.join();
 }
+
+// A tick that has finished collecting when the destructor begins still serializes its request before it pushes, and
+// the client only counts the push once it starts: stopping the client before then ends nothing.
+TEST_CASE("An OpenTelemetry exporter destroyed while it prepares a push does not wait for the collector to answer", "[opentelemetry][threads]")
+{
+    SilentCollector collector;
+    auto otel = std::make_unique<OpenTelemetry>(collector.config());
+    std::promise<void> collected;
+    std::atomic<bool> first{true};
+    otel->OnInterval([&first, &collected](metrics::v1::ResourceMetrics &resource) {
+        // a request large enough to take a while to serialize
+        auto scope = resource.add_scope_metrics();
+        for (int i = 0; i < 200000; ++i) {
+            scope->add_metrics()->set_name(std::string(100, 'm'));
+        }
+        if (first.exchange(false)) {
+            collected.set_value();
+        }
+        return true;
+    });
+    collected.get_future().wait();
+    std::thread destroyer;
+    CHECK(destroyed_within_5_seconds(otel, destroyer));
+    collector.answer();
+    destroyer.join();
+}
