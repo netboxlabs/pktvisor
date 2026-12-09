@@ -37,14 +37,16 @@ void MockInputStream::start()
 
     static timer timer_thread{500ms};
     std::srand(std::time(nullptr));
-    _mock_work = timer_thread.set_interval(1s, [this] {
+    // a new guard: a stop cancelled the last one for good
+    _mock_guard = CallbackGuard{};
+    _mock_work = timer_thread.set_interval(1s, _mock_guard.wrap([this] {
         auto i = std::rand();
         _logger->info("mock input sends random int signal: {}", i);
         std::shared_lock lock(_input_mutex);
         for (auto &proxy : _event_proxies) {
             static_cast<MockInputEventProxy *>(proxy.get())->random_int_cb(i);
         }
-    });
+    }));
 
     _running = true;
 }
@@ -58,6 +60,7 @@ void MockInputStream::stop()
     _logger->info("mock input stop()");
 
     _mock_work->cancel();
+    _mock_guard.cancel();
 
     _running = false;
 }
