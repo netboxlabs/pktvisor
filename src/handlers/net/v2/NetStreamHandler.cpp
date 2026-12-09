@@ -288,6 +288,9 @@ void NetworkMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Met
     // static because caller guarantees only our own bucket type
     const auto &other = static_cast<const NetworkMetricsBucket &>(o);
 
+    // the packet thread adds directions to the live bucket, which a merged window reads
+    std::shared_lock r_lock(other._mutex);
+
     // generate transaction directions if they do not exist
     {
         std::unique_lock w_lock(_mutex);
@@ -306,7 +309,6 @@ void NetworkMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Met
         }
     }
 
-    std::shared_lock r_lock(other._mutex);
     std::unique_lock w_lock(_mutex);
 
     group_enabled(group::NetMetrics::Counters) ? _filtered += other._filtered : void();
@@ -333,6 +335,8 @@ void NetworkMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Met
 void NetworkMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels) const
 {
 
+    // the packet thread adds directions to the live bucket, which a live window reads
+    std::shared_lock r_lock(_mutex);
     if (group_enabled(group::NetMetrics::Quantiles)) {
         for (auto &net : _net) {
             auto dir_labels = add_labels;
@@ -349,8 +353,6 @@ void NetworkMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::Labe
         num_events->to_prometheus(ser, add_labels);
         num_samples->to_prometheus(ser, add_labels);
     }
-
-    std::shared_lock r_lock(_mutex);
 
     group_enabled(group::NetMetrics::Counters) ? _filtered.to_prometheus(ser, add_labels) : void();
 
@@ -384,6 +386,8 @@ void NetworkMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::Labe
 
 void NetworkMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start_ts, timespec &end_ts, Metric::LabelMap add_labels) const
 {
+    // the packet thread adds directions to the live bucket, which a live window reads
+    std::shared_lock r_lock(_mutex);
     if (group_enabled(group::NetMetrics::Quantiles)) {
         for (auto &net : _net) {
             auto dir_labels = add_labels;
@@ -400,8 +404,6 @@ void NetworkMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, ti
         num_events->to_opentelemetry(scope, start_ts, end_ts, add_labels);
         num_samples->to_opentelemetry(scope, start_ts, end_ts, add_labels);
     }
-
-    std::shared_lock r_lock(_mutex);
 
     group_enabled(group::NetMetrics::Counters) ? _filtered.to_opentelemetry(scope, start_ts, end_ts, add_labels) : void();
 
@@ -438,6 +440,8 @@ void NetworkMetricsBucket::to_json(json &j) const
 
     // do rates first, which handle their own locking
     bool live_rates = !read_only() && !recorded_stream();
+    // the packet thread adds directions to the live bucket, which a live window reads
+    std::shared_lock r_lock(_mutex);
     if (group_enabled(group::NetMetrics::Quantiles)) {
         for (auto &net : _net) {
             net.second.rate.to_json(j[_dir_str.at(net.first)], live_rates);
@@ -452,8 +456,6 @@ void NetworkMetricsBucket::to_json(json &j) const
         num_events->to_json(j);
         num_samples->to_json(j);
     }
-
-    std::shared_lock r_lock(_mutex);
 
     group_enabled(group::NetMetrics::Counters) ? _filtered.to_json(j) : void();
 

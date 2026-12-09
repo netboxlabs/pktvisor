@@ -237,12 +237,14 @@ protected:
 #endif
                 j["metrics"]["periods"][i]["end_tstamp"] = ssts.str();
             }
-            j["metrics"]["periods"][i]["read_only"] = _metrics->bucket(i)->read_only();
+            // read before event_data_locked: a second shared lock taken while a writer waits never returns
+            bool read_only = _metrics->bucket(i)->read_only();
+            j["metrics"]["periods"][i]["read_only"] = read_only;
             j["metrics"]["periods"][i]["length"] = _metrics->bucket(i)->period_length();
             auto [num_events, num_samples, event_rate, event_lock] = _metrics->bucket(i)->event_data_locked();
             num_events->to_json(j["metrics"]["periods"][i]["events"]);
             num_samples->to_json(j["metrics"]["periods"][i]["events"]);
-            event_rate->to_json(j["metrics"]["periods"][i]["events"]["rates"], !_metrics->bucket(i)->read_only());
+            event_rate->to_json(j["metrics"]["periods"][i]["events"]["rates"], !read_only);
         }
     }
 

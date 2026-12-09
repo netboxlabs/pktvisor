@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #pragma once
+#include "CallbackGuard.h"
 #include "MetricLabels.h"
 #include "PrometheusSerializer.h"
 #include <nlohmann/json.hpp>
@@ -854,18 +855,20 @@ class Rate final : public Metric
     Quantile<int_fast32_t> _quantile;
 
     std::shared_ptr<timer::interval_handle> _timer_handle;
+    // the tick uses this rate, so cancel() waits for one in progress
+    CallbackGuard _tick_guard;
 
     void _start_timer()
     {
         // all rates use a single static timer object which holds its own thread
         // the tick argument determines the granularity of job running and canceling
         static timer timer_thread{100ms};
-        _timer_handle = timer_thread.set_interval(1s, [this] {
+        _timer_handle = timer_thread.set_interval(1s, _tick_guard.wrap([this] {
             _rate.store(_counter.exchange(0));
             // lock mutex for write
             std::unique_lock lock(_sketch_mutex);
             _quantile.update(_rate);
-        });
+        }));
     }
 
 public:
@@ -890,6 +893,7 @@ public:
     void cancel()
     {
         _timer_handle->cancel();
+        _tick_guard.cancel();
         std::unique_lock w_lock(_sketch_mutex);
         _rate.store(0, std::memory_order_relaxed);
         _counter.store(0, std::memory_order_relaxed);

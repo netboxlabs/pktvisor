@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "CallbackGuard.h"
 #include "InputStream.h"
 #include <spdlog/spdlog.h>
 #include <timer.hpp>
@@ -14,6 +15,8 @@ class MockInputStream : public visor::InputStream
 {
 
     std::shared_ptr<timer::interval_handle> _mock_work;
+    // the send uses this input, so stop() waits for one in progress
+    CallbackGuard _mock_guard;
     std::shared_ptr<spdlog::logger> _logger;
 
 public:

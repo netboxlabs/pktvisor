@@ -1,5 +1,6 @@
 #include "Policies.h"
 #include "StreamHandler.h"
+#include "tests/hangs_behind_events.h"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -71,6 +72,11 @@ public:
         return result;
     }
     const HandlerBucket *bucket(uint64_t) const
+    {
+        return &_bucket;
+    }
+    // the bucket the handler's info lists for every period
+    HandlerBucket *info_bucket()
     {
         return &_bucket;
     }
@@ -150,7 +156,28 @@ public:
     {
         _metrics->set_end_tstamp(stamp);
     }
+    HandlerBucket *test_info_bucket()
+    {
+        return _metrics->info_bucket();
+    }
 };
+
+// The handler's info lists its periods, the live one included, while the packet thread records events on it.
+TEST_CASE("A handler's info does not hang behind events recorded on its live period", "[metrics][handler][threads]")
+{
+    Configurable config;
+    config.config_set<uint64_t>("period", 1);
+    // left alive if the info hangs: the blocked threads still use it
+    auto handler = std::make_unique<TestStreamMetricsHandler>("my_handler", &config);
+    bool hung = test::hangs_behind_events(handler->test_info_bucket(), [h = handler.get()] {
+        nlohmann::json j;
+        h->test_common_info(j);
+    });
+    if (hung) {
+        handler.release();
+    }
+    CHECK_FALSE(hung);
+}
 
 TEST_CASE("StreamMetricsHandler tests", "[metrics][handler]")
 {
