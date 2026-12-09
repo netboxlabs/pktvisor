@@ -2,6 +2,8 @@
 #include "tests/hangs_behind_events.h"
 
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <map>
 #include <string>
 #include <thread>
@@ -725,6 +727,44 @@ TEST_CASE("Rate metrics", "[metrics][rate]")
         timespec stamp;
         r.to_opentelemetry(scope, stamp, stamp, {{"policy", "default"}});
     }
+}
+
+TEST_CASE("A guarded callback does not run once cancelled", "[metrics][rate]")
+{
+    CallbackGuard guard;
+    int calls = 0;
+    auto call = guard.wrap([&calls] { ++calls; });
+    call();
+    guard.cancel();
+    call();
+    CHECK(calls == 1);
+}
+
+// A rate's timer callback can be running on the timer thread when the rate is freed: cancel must wait for it.
+TEST_CASE("Cancelling a guarded callback waits for the call in progress", "[metrics][rate][threads]")
+{
+    CallbackGuard guard;
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::atomic<bool> finished{false};
+    auto call = guard.wrap([&entered, released = release.get_future().share(), &finished] {
+        entered.set_value();
+        released.wait();
+        finished = true;
+    });
+    std::thread timer_thread(call);
+    entered.get_future().wait();
+    bool finished_when_cancelled = false;
+    std::thread canceller([&guard, &finished, &finished_when_cancelled] {
+        guard.cancel();
+        finished_when_cancelled = finished;
+    });
+    // time for a cancel that does not wait to return before the call finishes
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    release.set_value();
+    canceller.join();
+    timer_thread.join();
+    CHECK(finished_when_cancelled);
 }
 
 static std::string otel_attribute(const metrics::v1::NumberDataPoint &point, const std::string &key)

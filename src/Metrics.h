@@ -28,6 +28,7 @@
 #include <array>
 #include <chrono>
 #include <math.h>
+#include <memory>
 #include <mutex>
 #include <regex>
 #include <set>
@@ -841,6 +842,39 @@ public:
 };
 
 /**
+ * Wraps a callback that another thread runs, such as a timer's, so that it does not run once cancel() has returned:
+ * cancel() waits for a call in progress. A timer's own cancel only stops the calls that have not started, so a
+ * callback that uses its owner could otherwise still be running when the owner is freed.
+ */
+class CallbackGuard
+{
+    struct State {
+        std::mutex mutex;
+        bool cancelled{false};
+    };
+    std::shared_ptr<State> _state = std::make_shared<State>();
+
+public:
+    template <typename F>
+    auto wrap(F f) const
+    {
+        return [state = _state, f = std::move(f)]() mutable {
+            std::lock_guard lock(state->mutex);
+            if (!state->cancelled) {
+                f();
+            }
+        };
+    }
+
+    // not from inside the callback: it waits for the callback to return
+    void cancel()
+    {
+        std::lock_guard lock(_state->mutex);
+        _state->cancelled = true;
+    }
+};
+
+/**
  * A Rate metric class which knows how to render its output. Note that this is only useful for "live" rates,
  * that is, calculating rates in real time and not from pre recorded streams
  *
@@ -854,18 +888,20 @@ class Rate final : public Metric
     Quantile<int_fast32_t> _quantile;
 
     std::shared_ptr<timer::interval_handle> _timer_handle;
+    // the tick uses this rate, so cancel() waits for one in progress
+    CallbackGuard _tick_guard;
 
     void _start_timer()
     {
         // all rates use a single static timer object which holds its own thread
         // the tick argument determines the granularity of job running and canceling
         static timer timer_thread{100ms};
-        _timer_handle = timer_thread.set_interval(1s, [this] {
+        _timer_handle = timer_thread.set_interval(1s, _tick_guard.wrap([this] {
             _rate.store(_counter.exchange(0));
             // lock mutex for write
             std::unique_lock lock(_sketch_mutex);
             _quantile.update(_rate);
-        });
+        }));
     }
 
 public:
@@ -890,6 +926,7 @@ public:
     void cancel()
     {
         _timer_handle->cancel();
+        _tick_guard.cancel();
         std::unique_lock w_lock(_sketch_mutex);
         _rate.store(0, std::memory_order_relaxed);
         _counter.store(0, std::memory_order_relaxed);
