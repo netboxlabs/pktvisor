@@ -36,8 +36,8 @@ bool DnsProbe::start(std::shared_ptr<uvw::loop> io_loop)
         throw NetProbeException("netprobe dns: failed to build DNS query for qname '" + _qname + "'");
     }
 
-    // transaction IDs come from the OS's entropy, as libuv reads it, rather than std::random_device, which can
-    // fault on some hardware
+    // each transaction ID is read from the OS's entropy by libuv (std::random_device can fault on some hardware);
+    // this generator is only for an attempt where that read fails
     uint64_t seed{0};
     if (uv_random(nullptr, nullptr, &seed, sizeof(seed), 0, nullptr) != 0) {
         seed = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^ reinterpret_cast<uintptr_t>(this);
@@ -170,7 +170,9 @@ void DnsProbe::_perform_dns_query()
         return;
     }
 
-    _xid = static_cast<uint16_t>(_rng() & 0xffff);
+    if (uv_random(nullptr, nullptr, &_xid, sizeof(_xid), 0, nullptr) != 0) {
+        _xid = static_cast<uint16_t>(_rng() & 0xffff);
+    }
     std::string query = _query_wire;
     query[0] = static_cast<char>(_xid >> 8);
     query[1] = static_cast<char>(_xid & 0xff);

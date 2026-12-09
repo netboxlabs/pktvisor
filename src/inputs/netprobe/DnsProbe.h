@@ -32,6 +32,7 @@ class DnsProbe final : public NetProbe
     std::string _query_wire; // built in start(), with transaction ID 0
     std::string _wire_qname; // "" for the root ("."), else _qname
     uint16_t _qtype_code{0};
+    // for a transaction ID when reading the OS's entropy fails
     std::mt19937 _rng;
     // the current attempt's transaction ID, and whether it waits for its reply
     uint16_t _xid{0};
