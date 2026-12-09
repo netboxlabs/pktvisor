@@ -100,9 +100,10 @@ static const char USAGE[] =
                                             window is pushed once, so this bounds how late it arrives (1 to 30, default: 5)
       --otel-tls                            Push over TLS. The OTEL destination's certificate must name the host and
                                             chain to a CA the system trusts, or to one in --otel-tls-ca
-      --otel-tls-ca FILE                    Verify the OTEL destination against only the CA certificates in FILE (PEM)
-      --otel-tls-cert FILE                  Present this client certificate (PEM) to the OTEL destination, with the
-                                            key in --otel-tls-key
+      --otel-tls-ca FILE                    With --otel-tls, verify the OTEL destination against only the CA
+                                            certificates in FILE (PEM)
+      --otel-tls-cert FILE                  With --otel-tls, present this client certificate (PEM) to the OTEL
+                                            destination, with the key in --otel-tls-key
       --otel-tls-key FILE                   The private key (PEM) of --otel-tls-cert
     Metric Enrichment Options:
       --iana-service-port-registry FILE     IANA Service Name and Transport Protocol Port Number Registry file in CSV format
@@ -644,6 +645,8 @@ int main(int argc, char *argv[])
             otel_config.tls_key = options.otel_setup.tls_key.value_or("");
             logger->info("Enabling OTEL TLS, trusting {}{}", otel_config.tls_ca.empty() ? "the system's CAs" : otel_config.tls_ca,
                 otel_config.tls_cert.empty() ? "" : fmt::format(", with client cert {} and key {}", otel_config.tls_cert, otel_config.tls_key));
+        } else if (options.otel_setup.tls_ca.has_value() || options.otel_setup.tls_cert.has_value() || options.otel_setup.tls_key.has_value()) {
+            logger->warn("--otel-tls-ca, --otel-tls-cert and --otel-tls-key do nothing without --otel-tls: pushing without TLS");
         }
         otel_config.path = options.otel_setup.path.value();
         otel_config.endpoint = options.otel_setup.host.value();
