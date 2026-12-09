@@ -56,7 +56,7 @@ bool DnsProbe::start(std::shared_ptr<uvw::loop> io_loop)
     }
 
     _timeout_timer->on<uvw::timer_event>([this](const auto &, auto &) {
-        if (!_pending) {
+        if (_stopped || !_pending) {
             return;
         }
         // the loop clock can lag the attempt's start, so the timer can fire before the attempt has run for
@@ -74,7 +74,8 @@ bool DnsProbe::start(std::shared_ptr<uvw::loop> io_loop)
     });
 
     _interval_timer->on<uvw::timer_event>([this](const auto &, auto &) {
-        if (!_drop_attempt()) {
+        // the callback that took the previous attempt's timeout can have stopped the probe
+        if (!_drop_attempt() || _stopped) {
             return;
         }
         if (!_dns.empty()) {
@@ -145,7 +146,8 @@ void DnsProbe::_perform_dns_query()
             _on_datagram(event.data.get(), event.length);
         }
     });
-    // the socket is connected, so an ICMP port or host unreachable from the resolver's address comes back as an error
+    // the socket is connected, so on Linux and macOS an ICMP port unreachable from the resolver comes back as an
+    // error; other unreachables can end as a timeout, and libuv on Windows drops the refusal, so a closed port times out
     _client->on<uvw::error_event>([this](const uvw::error_event &, uvw::udp_handle &handle) {
         if (_pending && &handle == _client.get()) {
             _pending = false;
@@ -200,16 +202,28 @@ void DnsProbe::_on_datagram(const char *data, size_t len)
     std::memcpy(rawbuf.get(), data, len);
     pcpp::DnsLayer dns(rawbuf.release(), len, nullptr, nullptr);
     auto *header = dns.getDnsHeader();
-    if (header->queryOrResponse != 1 || !dns_question_matches(dns, _wire_qname, _qtype_code)) {
+    if (header->queryOrResponse != 1) {
+        return;
+    }
+    // a resolver that refuses or cannot parse a query can send its error with only the header; any other reply
+    // must echo the question
+    bool error_without_question = dns.getQueryCount() == 0 && header->responseCode != 0;
+    if (!error_without_question && !dns_question_matches(dns, _wire_qname, _qtype_code)) {
+        return;
+    }
+    auto rtt = received - _attempt_start;
+    _pending = false;
+    _close_attempt();
+    // read after timeout_msec, as behind a blocked loop: a timeout, as ping counts a reply past its TTL
+    if (rtt >= std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(_config.timeout_msec))) {
+        _fail(ErrorType::Timeout, TestType::DNS, _name);
         return;
     }
     // a truncated reply (TC) is an answer with its rcode, though its sections are incomplete
     bool parse_ok = header->truncation || dns_response_fully_parsed(dns);
     uint8_t rcode = parse_ok ? static_cast<uint8_t>(header->responseCode) : 0;
-    auto rtt_us = std::chrono::duration_cast<std::chrono::microseconds>(received - _attempt_start).count();
+    auto rtt_us = std::chrono::duration_cast<std::chrono::microseconds>(rtt).count();
 
-    _pending = false;
-    _close_attempt();
     timespec stamp;
     std::timespec_get(&stamp, TIME_UTC);
     _dns_result(rcode, parse_ok, static_cast<uint64_t>(rtt_us), _name, stamp);
@@ -219,6 +233,7 @@ bool DnsProbe::stop()
 {
     // Called on the loop thread (from NetProbeInputStream's async stop callback),
     // so closing the handles here is safe and leaves the loop quiescent for close().
+    _stopped = true;
     _pending = false;
     if (_interval_timer && !_interval_timer->closing()) {
         _interval_timer->stop();

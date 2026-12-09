@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <httplib.h>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -587,6 +588,29 @@ TEST_CASE("NetProbe DoH config: qname exceeding DNS label limit rejected", "[net
     targets->config_set<std::shared_ptr<visor::Configurable>>("cf_doh", target);
     stream.config_set<std::shared_ptr<visor::Configurable>>("targets", targets);
     CHECK_THROWS_WITH(stream.start(), "netprobe: qname '" + long_label + ".example.com' has a DNS label longer than 63 characters");
+}
+
+TEST_CASE("NetProbe DoH config: a qname label that starts with '#', or a name of only dots, is rejected", "[netprobe][config][doh]")
+{
+    using Catch::Matchers::Message;
+    auto check = [](const std::string &qname, const std::string &error) {
+        INFO(qname);
+        NetProbeInputStream stream{"net-probe-test-doh-badqname"};
+        stream.config_set("test_type", "doh");
+        stream.config_set("qname", qname);
+        auto targets = std::make_shared<visor::Configurable>();
+        auto target = std::make_shared<visor::Configurable>();
+        target->config_set("target", "https://1.1.1.1/dns-query");
+        targets->config_set<std::shared_ptr<visor::Configurable>>("cf_doh", target);
+        stream.config_set<std::shared_ptr<visor::Configurable>>("targets", targets);
+        CHECK_THROWS_MATCHES(stream.start(), visor::ConfigException, Message(error));
+    };
+    // pcpp would encode "#1" as a compression pointer and drop the rest of the name
+    check("#1.example.com", "netprobe: qname '#1.example.com' has a DNS label that starts with '#'");
+    check("www.#example.com", "netprobe: qname 'www.#example.com' has a DNS label that starts with '#'");
+    // dropping the trailing dot of ".." left the root
+    check("..", "netprobe: qname '..' has an empty DNS label");
+    check("...", "netprobe: qname '...' has an empty DNS label");
 }
 
 TEST_CASE("NetProbe http/doh config: invalid target URL rejected", "[netprobe][config]")
@@ -2797,13 +2821,16 @@ TEST_CASE("dns config: a resolver by address or by name starts, and counts as a 
     by_name->config_set("target", std::string("localhost"));
     by_name->config_set<uint64_t>("port", 5353);
     d.stream->config_get<std::shared_ptr<visor::Configurable>>("targets")->config_set<std::shared_ptr<visor::Configurable>>("by_name", by_name);
+    auto v6 = std::make_shared<visor::Configurable>();
+    v6->config_set("target", std::string("::1"));
+    d.stream->config_get<std::shared_ptr<visor::Configurable>>("targets")->config_set<std::shared_ptr<visor::Configurable>>("v6", v6);
     // http_method is ignored for dns, as for ping and tcp
     d.stream->config_set("http_method", std::string("PUT"));
 
     REQUIRE_NOTHROW(d.stream->start());
     nlohmann::json j;
     d.stream->info_json(j);
-    CHECK(j[d.stream->schema_key()]["current_targets_total"] == 2);
+    CHECK(j[d.stream->schema_key()]["current_targets_total"] == 3);
     CHECK_NOTHROW(d.stream->stop());
 }
 
@@ -2828,6 +2855,24 @@ TEST_CASE("dns config: qname is required and checked like doh's, and qtype is re
         std::string long_label(64, 'a');
         d.stream->config_set("qname", long_label + ".example.com");
         CHECK_THROWS_MATCHES(d.stream->start(), visor::ConfigException, Message("netprobe: qname '" + long_label + ".example.com' has a DNS label longer than 63 characters"));
+    }
+    SECTION("a label that starts with '#', and a name of only dots")
+    {
+        for (auto [qname, error] : std::vector<std::pair<std::string, std::string>>{
+                 {"#1.example.com", "has a DNS label that starts with '#'"},
+                 {"www.#example.com", "has a DNS label that starts with '#'"},
+                 {"..", "has an empty DNS label"},
+                 {"...", "has an empty DNS label"}}) {
+            INFO(qname);
+            auto d = make_dns_stream("127.0.0.1");
+            d.stream->config_set("qname", qname);
+            CHECK_THROWS_MATCHES(d.stream->start(), visor::ConfigException, Message("netprobe: qname '" + qname + "' " + error));
+        }
+        // only a leading '#' is refused
+        auto d = make_dns_stream("127.0.0.1");
+        d.stream->config_set("qname", std::string("a#b.example.com"));
+        CHECK_NOTHROW(d.stream->start());
+        CHECK_NOTHROW(d.stream->stop());
     }
     SECTION("an unknown qtype")
     {
@@ -2914,6 +2959,24 @@ TEST_CASE("dns config: headers, proxy, tls and the http-only keys are refused", 
     }
 }
 
+TEST_CASE("dns config: a target must be an IP address or a host name, with its port in 'port'", "[netprobe][config][dns]")
+{
+    using Catch::Matchers::Message;
+    for (std::string target : {"8.8.8.8:53", "https://dns.example/dns-query", "[2001:db8::1]:53", "dns.example ", "dns\t.example"}) {
+        INFO(target);
+        auto d = make_dns_stream(target);
+        CHECK_THROWS_MATCHES(d.stream->start(), visor::ConfigException, Message("target 'resolver' must be an IP address or a host name; set the port with 'port'"));
+    }
+}
+
+TEST_CASE("dns config: a per-target resolve is refused", "[netprobe][config][dns]")
+{
+    using Catch::Matchers::Message;
+    auto d = make_dns_stream("dns.example");
+    d.target->config_set<visor::Configurable::StringList>("resolve", {"dns.example:53:127.0.0.1"});
+    CHECK_THROWS_MATCHES(d.stream->start(), visor::ConfigException, Message("target 'resolver' has 'resolve', which is not supported for test_type 'dns'"));
+}
+
 TEST_CASE("dns config: an ip_version that a literal target does not match is refused", "[netprobe][config][dns]")
 {
     using Catch::Matchers::Message;
@@ -2967,6 +3030,18 @@ std::string dns_reply(const std::string &query, uint8_t rcode = 0, bool answer =
     return out;
 }
 
+// a reply to `query` of only the header: its transaction ID, `rcode`, and no question
+std::string dns_header_reply(const std::string &query, uint8_t rcode)
+{
+    std::string reply = query.substr(0, 12);
+    // QR and RD, then RA and the rcode
+    reply[2] = static_cast<char>(0x81);
+    reply[3] = static_cast<char>(0x80 | rcode);
+    // QDCOUNT, ANCOUNT, NSCOUNT and ARCOUNT
+    std::fill(reply.begin() + 4, reply.end(), '\0');
+    return reply;
+}
+
 // the reply with its flags' first byte changed: QR is 0x80, TC 0x02
 std::string with_flags(std::string reply, uint8_t set, uint8_t clear = 0)
 {
@@ -2983,9 +3058,10 @@ sockaddr_storage socket_address_of(const std::string &ip, unsigned int port)
     return addr;
 }
 
-// A UDP resolver stub on ip:port of `loop` that sends back what `respond` returns for each query, and calls
-// `on_query` first. Null when it cannot bind.
-std::shared_ptr<uvw::udp_handle> dns_stub(const std::shared_ptr<uvw::loop> &loop, const std::string &ip, unsigned int port, DnsResponder respond, std::function<void()> on_query)
+// A UDP resolver stub on ip:port of `loop` that sends back what `respond` returns for each query, from `sender`
+// when set, and calls `on_query` first. Null when it cannot bind.
+std::shared_ptr<uvw::udp_handle> dns_stub(const std::shared_ptr<uvw::loop> &loop, const std::string &ip, unsigned int port, DnsResponder respond, std::function<void()> on_query,
+    std::shared_ptr<uvw::udp_handle> sender = nullptr)
 {
     auto stub = loop->resource<uvw::udp_handle>();
     auto addr = socket_address_of(ip, port);
@@ -2993,12 +3069,13 @@ std::shared_ptr<uvw::udp_handle> dns_stub(const std::shared_ptr<uvw::loop> &loop
         stub->close();
         return nullptr;
     }
-    stub->on<uvw::udp_data_event>([respond, on_query](const uvw::udp_data_event &event, uvw::udp_handle &handle) {
+    stub->on<uvw::udp_data_event>([respond, on_query, sender](const uvw::udp_data_event &event, uvw::udp_handle &handle) {
         on_query();
         auto to = socket_address_of(event.sender.ip, event.sender.port);
+        auto &from = sender ? *sender : handle;
         for (auto reply : respond(std::string(event.data.get(), event.length))) {
             uv_buf_t buf = uv_buf_init(reply.data(), static_cast<unsigned int>(reply.size()));
-            uv_udp_try_send(handle.raw(), &buf, 1, reinterpret_cast<const sockaddr *>(&to));
+            uv_udp_try_send(from.raw(), &buf, 1, reinterpret_cast<const sockaddr *>(&to));
         }
     });
     stub->recv();
@@ -3019,6 +3096,12 @@ struct DnsProbeSetup {
     uint64_t timeout_msec{40};
     // the loop is blocked for 30 ms just before that tick of the probe (the first is 1)
     std::optional<int> block_tick;
+    // the loop is blocked for this long once the stub has replied, before the probe reads the reply
+    std::optional<unsigned int> block_after_query_ms;
+    // the stub replies from a second socket on its address, so from another port
+    bool reply_from_other_port{false};
+    // the probe is stopped inside the callback of its last outcome, rather than from the loop after it
+    bool stop_in_callback{false};
 };
 
 struct DnsProbeRun {
@@ -3030,6 +3113,8 @@ struct DnsProbeRun {
     // query: the stub reads it after the probe starts the attempt's clock, so this can be a few ms short
     int64_t youngest_timeout_ms{-1};
     uint64_t max_rtt_us{0};
+    // every query the stub got, including any after the last outcome
+    int queries{0};
     int left_open{0};
     int loop_close{0};
 };
@@ -3059,17 +3144,35 @@ DnsProbeRun run_dns_probe(const DnsProbeSetup &setup)
     auto loop = uvw::loop::create();
     steady_clock::time_point last_query;
     std::shared_ptr<uvw::udp_handle> stub;
+    std::shared_ptr<uvw::udp_handle> other;
     unsigned int port;
     int outcomes = 0;
     if (setup.respond) {
+        if (setup.reply_from_other_port) {
+            other = loop->resource<uvw::udp_handle>();
+            auto addr = socket_address_of(setup.ip, 0);
+            REQUIRE(other->bind(reinterpret_cast<const sockaddr &>(addr)) == 0);
+        }
         // a tick that reports a timeout starts the next attempt, which the stop then cuts short: its query is not
         // recorded, while any outcome past the last is
-        stub = dns_stub(loop, setup.ip, 0, *setup.respond, [&run, &last_query, &outcomes, &setup] {
-            if (outcomes < setup.attempts) {
-                run.events.push_back("Q");
-                last_query = steady_clock::now();
-            }
-        });
+        stub = dns_stub(
+            loop, setup.ip, 0, *setup.respond, [&run, &last_query, &outcomes, &setup, &loop] {
+                ++run.queries;
+                if (outcomes < setup.attempts) {
+                    run.events.push_back("Q");
+                    last_query = steady_clock::now();
+                }
+                if (setup.block_after_query_ms) {
+                    // runs with the loop's next timers, after this reply is sent and before the probe can read it
+                    auto block = loop->resource<uvw::timer_handle>();
+                    block->on<uvw::timer_event>([ms = *setup.block_after_query_ms](const auto &, auto &timer) {
+                        uv_sleep(ms);
+                        timer.close();
+                    });
+                    block->start(uvw::timer_handle::time{0}, uvw::timer_handle::time{0});
+                }
+            },
+            other);
         if (!stub) {
             run.bound = false;
             loop->run();
@@ -3095,20 +3198,29 @@ DnsProbeRun run_dns_probe(const DnsProbeSetup &setup)
 
     std::unique_ptr<DnsProbe> probe;
     auto stop = loop->resource<uvw::timer_handle>();
-    stop->on<uvw::timer_event>([&probe, &stub](const auto &, auto &timer) {
+    stop->on<uvw::timer_event>([&probe, &stub, &other](const auto &, auto &timer) {
         probe->stop();
         if (stub) {
             stub->close();
+        }
+        if (other) {
+            other->close();
         }
         timer.close();
     });
     stop->start(uvw::timer_handle::time{3000}, uvw::timer_handle::time{0});
 
-    // the stop comes from the loop rather than from inside the probe's callback, as NetProbeInputStream's does
-    auto outcome = [&run, &outcomes, &stop, &setup](std::string event) {
+    // the stop comes from the loop rather than from inside the probe's callback, as NetProbeInputStream's does,
+    // unless stop_in_callback
+    auto outcome = [&run, &outcomes, &stop, &setup, &probe](std::string event) {
         run.events.push_back(std::move(event));
         if (++outcomes == setup.attempts) {
-            stop->start(uvw::timer_handle::time{0}, uvw::timer_handle::time{0});
+            if (setup.stop_in_callback) {
+                probe->stop();
+            }
+            // after a stop in the callback, the stub has time to get any query the probe sends after it: 100 ms on
+            // a loop clock that can lag by as long as the loop was blocked
+            stop->start(uvw::timer_handle::time{setup.stop_in_callback ? 100u : 0u}, uvw::timer_handle::time{0});
         }
     };
     probe = std::make_unique<DnsProbe>(0, "resolver", setup.host_name.empty() ? pcpp::IPAddress(setup.ip) : pcpp::IPAddress(), setup.host_name, port,
@@ -3216,8 +3328,49 @@ TEST_CASE("dns probe: a reply to another question is ignored, so the attempt tim
     check_closed(run);
 }
 
-TEST_CASE("dns probe: a datagram that is not a response, or too short for one, is ignored", "[netprobe][dns]")
+TEST_CASE("dns probe: an error reply with only the header is a result with its rcode, but a NOERROR one is ignored", "[netprobe][dns]")
 {
+    SECTION("REFUSED without the question")
+    {
+        DnsProbeSetup setup;
+        setup.respond = [](const std::string &q) { return std::vector<std::string>{dns_header_reply(q, 5)}; };
+        auto run = run_dns_probe(setup);
+        CHECK(run.events == each_attempt({"Q", "R5"}));
+        check_closed(run);
+    }
+    SECTION("NOERROR without the question")
+    {
+        DnsProbeSetup setup;
+        setup.respond = [](const std::string &q) { return std::vector<std::string>{dns_header_reply(q, 0)}; };
+        auto run = run_dns_probe(setup);
+        CHECK(run.events == each_attempt({"Q", "Ftimeout"}));
+        check_closed(run);
+    }
+    SECTION("REFUSED with another question")
+    {
+        DnsProbeSetup setup;
+        setup.respond = [](const std::string &q) { return std::vector<std::string>{dns_reply(q, 5, false, std::string("example.net"))}; };
+        auto run = run_dns_probe(setup);
+        CHECK(run.events == each_attempt({"Q", "Ftimeout"}));
+        check_closed(run);
+    }
+}
+
+TEST_CASE("dns probe: a reply from another port of the resolver's address is ignored, so the attempt times out", "[netprobe][dns]")
+{
+    // the attempt's socket is connected, so the kernel drops the reply
+    DnsProbeSetup setup;
+    setup.respond = [](const std::string &q) { return std::vector<std::string>{dns_reply(q)}; };
+    setup.reply_from_other_port = true;
+    auto run = run_dns_probe(setup);
+    CHECK(run.events == each_attempt({"Q", "Ftimeout"}));
+    check_closed(run);
+}
+
+TEST_CASE("dns probe: a datagram that is not a response, or is shorter than a DNS header, is ignored", "[netprobe][dns]")
+{
+    // the 11-byte datagram would fail the later checks too, so this shows it is ignored, not that the length check
+    // is what drops it
     DnsProbeSetup setup;
     setup.respond = [](const std::string &q) {
         return std::vector<std::string>{with_flags(dns_reply(q, 2), 0, 0x80), q.substr(0, 11), dns_reply(q)};
@@ -3313,13 +3466,101 @@ TEST_CASE("dns probe: an attempt the next tick finds waiting gets its whole time
     check_closed(run);
 }
 
+TEST_CASE("dns probe: a reply read after the timeout, behind a blocked loop, is a timeout", "[netprobe][dns]")
+{
+    // the stub replies at once, and the loop is blocked for 60 ms, past the 40 ms timeout, before the probe reads it
+    DnsProbeSetup setup;
+    setup.respond = [](const std::string &q) { return std::vector<std::string>{dns_reply(q)}; };
+    setup.block_after_query_ms = 60;
+    auto run = run_dns_probe(setup);
+    CHECK(run.events == each_attempt({"Q", "Ftimeout"}));
+    check_closed(run);
+}
+
+TEST_CASE("dns probe: a probe stopped by the callback that took its last timeout starts no attempt after it", "[netprobe][dns]")
+{
+    // the loop is blocked just before the second tick, which so finds the first attempt past its timeout and takes it
+    // before the timeout timer does; that timeout's callback stops the probe
+    DnsProbeSetup setup;
+    setup.respond = [](const std::string &) { return std::vector<std::string>{}; };
+    setup.interval_msec = 50;
+    setup.timeout_msec = 50;
+    setup.attempts = 1;
+    setup.block_tick = 2;
+    setup.stop_in_callback = true;
+    auto run = run_dns_probe(setup);
+    CHECK(run.events == std::vector<std::string>{"Q", "Ftimeout"});
+    CHECK(run.queries == 1);
+    check_closed(run);
+}
+
 TEST_CASE("dns probe: a closed port is a connect failure", "[netprobe][dns]")
 {
+#ifdef _WIN32
+    SKIP("libuv on Windows drops the ICMP port unreachable, so a closed port times out");
+#endif
     // the attempt's socket is connected, so the ICMP port unreachable comes back to it as ECONNREFUSED
     DnsProbeSetup setup;
     auto run = run_dns_probe(setup);
     REQUIRE(run.bound);
     CHECK(run.events == each_attempt({"Fconnect"}));
+    check_closed(run);
+}
+
+TEST_CASE("dns probe: a closed port on an IPv6 resolver is a connect failure", "[netprobe][dns][ipv6]")
+{
+#ifdef _WIN32
+    SKIP("libuv on Windows drops the ICMP port unreachable, so a closed port times out");
+#endif
+    DnsProbeSetup setup;
+    setup.ip = "::1";
+    auto run = run_dns_probe(setup);
+    if (!run.bound) {
+        SKIP("this host has no IPv6 loopback");
+    }
+    CHECK(run.events == each_attempt({"Fconnect"}));
+    check_closed(run);
+}
+
+namespace {
+// Whether the system resolver fails to resolve `name`, or none when it has not answered within `bound`. The lookup
+// runs on a thread of its own, left behind if it hangs.
+std::optional<bool> lookup_fails_within(const std::string &name, milliseconds bound)
+{
+    auto failed = std::make_shared<std::promise<bool>>();
+    auto result = failed->get_future();
+    std::thread([name, failed] {
+        addrinfo *info = nullptr;
+        int rc = getaddrinfo(name.c_str(), nullptr, nullptr, &info);
+        if (info) {
+            freeaddrinfo(info);
+        }
+        failed->set_value(rc != 0);
+    }).detach();
+    if (result.wait_for(bound) != std::future_status::ready) {
+        return std::nullopt;
+    }
+    return result.get();
+}
+}
+
+TEST_CASE("dns probe: a host name that does not resolve is a lookup failure", "[netprobe][dns]")
+{
+    // a .invalid name never resolves (RFC 6761)
+    const std::string name = "netprobe-dns-test.invalid";
+    auto fails = lookup_fails_within(name, 500ms);
+    if (!fails) {
+        SKIP("the system resolver did not answer for a .invalid name within 500 ms");
+    }
+    if (!*fails) {
+        SKIP("the system resolver resolves a .invalid name");
+    }
+    DnsProbeSetup setup;
+    setup.host_name = name;
+    setup.force_ipv6 = false;
+    auto run = run_dns_probe(setup);
+    REQUIRE(run.bound);
+    CHECK(run.events == each_attempt({"Flookup"}));
     check_closed(run);
 }
 

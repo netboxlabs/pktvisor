@@ -179,8 +179,9 @@ void NetProbeInputStream::start()
         _qname = config_get<std::string>("qname");
         // Normalize a trailing dot (FQDN form, e.g. "example.com."): pcpp encodes/decodes names
         // without it, so keeping it would both corrupt the query wire and break the response
-        // question-echo comparison in the doh and dns probes. Guard size>1 so the root "." isn't emptied.
-        if (_qname.size() > 1 && _qname.back() == '.') {
+        // question-echo comparison in the doh and dns probes. Guard size>1 so the root "." isn't emptied, and
+        // keep a name that ends in ".." (such as "..") as it is, so its empty label is refused below.
+        if (_qname.size() > 1 && _qname.back() == '.' && _qname[_qname.size() - 2] != '.') {
             _qname.pop_back();
         }
     }
@@ -406,6 +407,9 @@ void NetProbeInputStream::start()
                 if (config->config_exists("headers")) {
                     throw ConfigException("per-target 'headers' is not supported for test_type 'dns'");
                 }
+                if (config->config_exists("resolve")) {
+                    throw ConfigException(fmt::format("target '{}' has 'resolve', which is not supported for test_type 'dns'", key));
+                }
                 port = 53;
                 if (config->config_exists("port")) {
                     auto dns_port = config->config_get<uint64_t>("port");
@@ -430,6 +434,10 @@ void NetProbeInputStream::start()
             }
 
             auto target = config->config_get<std::string>("target");
+            // such as "8.8.8.8:53" or a DoH URL, which would otherwise be looked up as a host name every interval
+            if (_type == TestType::DNS && target.find_first_of("/: \t\n\v\f\r") != std::string::npos && !pcpp::IPv6Address::isValidIPv6Address(target)) {
+                throw ConfigException(fmt::format("target '{}' must be an IP address or a host name; set the port with 'port'", key));
+            }
             if (pcpp::IPv4Address::isValidIPv4Address(target) || pcpp::IPv6Address::isValidIPv6Address(target)) {
                 bool literal_v6 = pcpp::IPv6Address::isValidIPv6Address(target);
                 if (force_ipv6.has_value() && *force_ipv6 != literal_v6) {
@@ -467,6 +475,9 @@ void NetProbeInputStream::start()
                         throw ConfigException(fmt::format("netprobe: qname '{}' has an empty DNS label", _qname));
                     }
                     label_len = 0;
+                } else if (label_len == 0 && ch == '#') {
+                    // pcpp encodes such a label as a compression pointer and drops the rest of the name
+                    throw ConfigException(fmt::format("netprobe: qname '{}' has a DNS label that starts with '#'", _qname));
                 } else if (++label_len > 63) {
                     throw ConfigException(fmt::format("netprobe: qname '{}' has a DNS label longer than 63 characters", _qname));
                 }

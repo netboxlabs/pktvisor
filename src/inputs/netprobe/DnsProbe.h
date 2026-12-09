@@ -36,6 +36,8 @@ class DnsProbe final : public NetProbe
     // the current attempt's transaction ID, and whether it waits for its reply
     uint16_t _xid{0};
     bool _pending{false};
+    // set by stop(), which a callback of the probe's can call: no attempt starts after it
+    bool _stopped{false};
     std::chrono::steady_clock::time_point _attempt_start;
     std::shared_ptr<uvw::timer_handle> _interval_timer;
     std::shared_ptr<uvw::timer_handle> _timeout_timer;
