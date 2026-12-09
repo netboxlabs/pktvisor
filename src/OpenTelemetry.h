@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "CallbackGuard.h"
 #include "HttpServer.h"
 #include <functional>
 #include <timer.hpp>
@@ -40,6 +41,8 @@ class OpenTelemetry
     collector::metrics::v1::ExportMetricsServiceRequest _request;
     metrics::v1::ResourceMetrics *_resource;
     std::shared_ptr<timer::interval_handle> _timer_handle;
+    // the tick uses this exporter, so the destructor waits for one in progress
+    CallbackGuard _tick_guard;
     std::function<bool(metrics::v1::ResourceMetrics &resource)> _callback;
 
 public:
@@ -53,7 +56,7 @@ public:
         _resource = _request.add_resource_metrics();
         static timer timer_thread{std::chrono::seconds(config.interval_sec)};
         auto path = config.path;
-        _timer_handle = timer_thread.set_interval(std::chrono::seconds(config.interval_sec), [path, this] {
+        _timer_handle = timer_thread.set_interval(std::chrono::seconds(config.interval_sec), _tick_guard.wrap([path, this] {
             _resource->clear_scope_metrics();
             if (_callback && _callback(*_resource)) {
                 if (auto body_size = _request.ByteSizeLong(); body_size > sizeof(_request)) {
@@ -62,12 +65,15 @@ public:
                     auto result = _client->Post(path, body.get(), body_size, BIN_CONTENT_TYPE);
                 }
             }
-        });
+        }));
     }
 
     ~OpenTelemetry()
     {
         _timer_handle->cancel();
+        // a push in progress waits up to 300 seconds for the collector to answer: end it now
+        _client->stop();
+        _tick_guard.cancel();
         _resource->clear_resource();
         _resource = nullptr;
     }
