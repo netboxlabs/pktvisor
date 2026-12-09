@@ -288,6 +288,9 @@ void NetworkMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Met
     // static because caller guarantees only our own bucket type
     const auto &other = static_cast<const NetworkMetricsBucket &>(o);
 
+    // the packet thread adds directions to the live bucket, which a merged window reads
+    std::shared_lock r_lock(other._mutex);
+
     // generate transaction directions if they do not exist
     {
         std::unique_lock w_lock(_mutex);
@@ -306,7 +309,6 @@ void NetworkMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Met
         }
     }
 
-    std::shared_lock r_lock(other._mutex);
     std::unique_lock w_lock(_mutex);
 
     group_enabled(group::NetMetrics::Counters) ? _filtered += other._filtered : void();

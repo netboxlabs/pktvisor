@@ -634,6 +634,9 @@ void DnsMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Metric:
     // static because caller guarantees only our own bucket type
     const auto &other = static_cast<const DnsMetricsBucket &>(o);
 
+    // the packet thread adds directions to the live bucket, which a merged window reads
+    std::shared_lock r_lock(other._mutex);
+
     // generate transaction directions if they do not exist
     for (auto &dns : other._dns) {
         dir_setup(dns.first);
@@ -644,7 +647,6 @@ void DnsMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Metric:
         group_enabled(group::DnsMetrics::Quantiles) ? _dns.at(dns.first).dnsRate.merge(dns.second.dnsRate, agg_operator) : void();
     }
 
-    std::shared_lock r_lock(other._mutex);
     std::unique_lock w_lock(_mutex);
 
     group_enabled(group::DnsMetrics::Counters) ? _filtered += other._filtered : void();

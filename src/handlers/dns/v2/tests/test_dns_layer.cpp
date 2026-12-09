@@ -3,8 +3,11 @@
 #include <catch2/catch_test_visor.hpp>
 
 #include <catch2/otel_helpers.hpp>
+#include <bitset>
+#include <chrono>
 #include <opentelemetry/proto/metrics/v1/metrics.pb.h>
 #include <sstream>
+#include <thread>
 
 #include "DnsStreamHandler.h"
 #include "GeoDB.h"
@@ -1108,4 +1111,26 @@ TEST_CASE("DNS qname that is not UTF-8 is escaped in every output", "[pcap][dns]
     // A strict decoder, like the agent's, refuses the whole export when one string is not UTF-8.
     opentelemetry::proto::metrics::v1::ScopeMetrics decoded;
     CHECK(decoded.ParseFromString(scope.SerializeAsString()));
+}
+
+// A merged window reads the live bucket while the packet thread adds a direction to it, which it does holding the
+// bucket's lock.
+TEST_CASE("A DNS v2 merge reads nothing of a bucket while a writer holds its lock", "[dns][unit][threads]")
+{
+    std::bitset<visor::GROUP_SIZE> groups;
+    groups.set();
+    DnsMetricsBucket live;
+    live.configure_groups(&groups);
+    live.dir_setup(TransactionDirection::in);
+    auto *lock = live.get_xact_data_locked(TransactionDirection::in).lock.mutex();
+    lock->lock();
+    DnsMetricsBucket merged;
+    std::thread merger([&live, &merged] { merged.merge(live); });
+    // time for a merge that does not wait for the lock to read the bucket
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    bool read_while_locked = merged.has_dir(TransactionDirection::in);
+    lock->unlock();
+    merger.join();
+    CHECK_FALSE(read_while_locked);
+    CHECK(merged.has_dir(TransactionDirection::in));
 }
