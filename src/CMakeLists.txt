@@ -96,6 +96,7 @@ add_executable(unit-tests-visor-core
         tests/test_prometheus_serializer.cpp
         tests/test_core_server.cpp
         tests/test_opentelemetry.cpp
+        tests/test_opentelemetry_tls.cpp
         )
 
 target_include_directories(unit-tests-visor-core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

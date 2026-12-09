@@ -9,6 +9,9 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <stdexcept>
 #include <timer.hpp>
 #ifdef __GNUC__
 #pragma GCC diagnostic push
@@ -33,13 +36,18 @@ struct OtelConfig {
     std::string path{"/v1/metrics"};
     uint32_t port_number{4318};
     uint64_t interval_sec{5};
+    // push over TLS, verifying the collector's certificate and that it names endpoint
+    bool tls{false};
+    // the only CA certificates (PEM) the collector's certificate is verified against; empty: the system's trusted CAs
+    std::string tls_ca;
+    // a client certificate and its private key (PEM) to present to the collector: both or neither
     std::string tls_cert;
     std::string tls_key;
 };
 
 class OpenTelemetry
 {
-    std::unique_ptr<httplib::Client> _client;
+    std::unique_ptr<httplib::ClientImpl> _client;
     collector::metrics::v1::ExportMetricsServiceRequest _request;
     metrics::v1::ResourceMetrics *_resource;
     std::shared_ptr<timer::interval_handle> _timer_handle;
@@ -51,14 +59,36 @@ class OpenTelemetry
     std::mutex _callback_mutex;
     std::function<bool(metrics::v1::ResourceMetrics &resource)> _callback;
 
+    // With TLS, the client verifies the collector's certificate, and that it names config.endpoint, against
+    // config.tls_ca or the system's trusted CAs. It throws on a file it cannot use, so a bad setup stops at start.
+    static std::unique_ptr<httplib::ClientImpl> make_client(const OtelConfig &config)
+    {
+        auto port = static_cast<int>(config.port_number);
+        if (!config.tls) {
+            return std::make_unique<httplib::ClientImpl>(config.endpoint, port);
+        }
+        if (config.tls_cert.empty() != config.tls_key.empty()) {
+            throw std::runtime_error("OpenTelemetry TLS takes both a client certificate and its key, or neither");
+        }
+        auto client = std::make_unique<httplib::SSLClient>(config.endpoint, port, config.tls_cert, config.tls_key);
+        if (!client->is_valid()) {
+            ERR_clear_error();
+            throw std::runtime_error(fmt::format("OpenTelemetry TLS cannot use the client certificate {} with the key {}", config.tls_cert, config.tls_key));
+        }
+        if (!config.tls_ca.empty()) {
+            if (SSL_CTX_load_verify_locations(static_cast<SSL_CTX *>(client->tls_context()), config.tls_ca.c_str(), nullptr) != 1) {
+                ERR_clear_error();
+                throw std::runtime_error(fmt::format("OpenTelemetry TLS cannot load CA certificates from {}", config.tls_ca));
+            }
+            client->enable_system_ca(false);
+        }
+        return client;
+    }
+
 public:
     OpenTelemetry(const OtelConfig &config)
+        : _client(make_client(config))
     {
-        if (!config.tls_cert.empty() && !config.tls_key.empty()) {
-            _client = std::make_unique<httplib::Client>(config.endpoint, config.port_number, config.tls_cert, config.tls_key);
-        } else {
-            _client = std::make_unique<httplib::Client>(config.endpoint, config.port_number);
-        }
         _resource = _request.add_resource_metrics();
         static timer timer_thread{std::chrono::seconds(config.interval_sec)};
         auto path = config.path;
