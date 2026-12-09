@@ -98,9 +98,12 @@ static const char USAGE[] =
       --otel-port PORT                      Set OTEL destination port number (default: 4318)
       --otel-interval N                     How often, in seconds, the exporter checks for closed windows to push. Each
                                             window is pushed once, so this bounds how late it arrives (1 to 30, default: 5)
-      --otel-tls                            Enable TLS when connecting to OTEL destination
-      --otel-tls-cert FILE                  Use given TLS cert. Required if --otel-tls is enabled.
-      --otel-tls-key FILE                   Use given TLS private key. Required if --otel-tls is enabled.
+      --otel-tls                            Push over TLS. The OTEL destination's certificate must name the host and
+                                            chain to a CA the system trusts, or to one in --otel-tls-ca
+      --otel-tls-ca FILE                    Verify the OTEL destination against only the CA certificates in FILE (PEM)
+      --otel-tls-cert FILE                  Present this client certificate (PEM) to the OTEL destination, with the
+                                            key in --otel-tls-key
+      --otel-tls-key FILE                   The private key (PEM) of --otel-tls-cert
     Metric Enrichment Options:
       --iana-service-port-registry FILE     IANA Service Name and Transport Protocol Port Number Registry file in CSV format
       --default-service-registry FILE       Default IANA Service Name Port Number Registry CSV file to be loaded if no other is specified
@@ -159,6 +162,7 @@ struct CmdOptions {
         std::optional<unsigned int> port;
         std::optional<std::string> host;
         std::optional<std::string> path;
+        std::optional<std::string> tls_ca;
         std::optional<std::string> tls_cert;
         std::optional<std::string> tls_key;
     };
@@ -347,6 +351,12 @@ void fill_cmd_options(std::map<std::string, docopt::value> args, CmdOptions &opt
         options.otel_setup.interval = config["otel_interval"].as<unsigned int>();
     } else {
         options.otel_setup.interval = 5;
+    }
+
+    if (args["--otel-tls-ca"]) {
+        options.otel_setup.tls_ca = args["--otel-tls-ca"].asString();
+    } else if (config["otel_tls_ca"]) {
+        options.otel_setup.tls_ca = config["otel_tls_ca"].as<std::string>();
     }
 
     if (args["--otel-tls-cert"]) {
@@ -617,20 +627,23 @@ int main(int argc, char *argv[])
         }
         http_config.key = options.web_server.tls_key.value();
         http_config.cert = options.web_server.tls_cert.value();
-        logger->info("Enabling TLS with cert {} and key {}", http_config.key, http_config.cert);
+        logger->info("Enabling TLS with cert {} and key {}", http_config.cert, http_config.key);
     }
 
     OtelConfig otel_config;
     if (options.otel_setup.otel_support) {
         otel_config.enable = true;
         if (options.otel_setup.tls_support) {
-            if (!options.otel_setup.tls_key.has_value() || !options.otel_setup.tls_cert.has_value()) {
-                logger->error("you must specify --otel-tls-key and --otel-tls-cert to use --otel-tls");
+            if (options.otel_setup.tls_key.has_value() != options.otel_setup.tls_cert.has_value()) {
+                logger->error("--otel-tls-cert and --otel-tls-key go together: give both or neither");
                 exit(EXIT_FAILURE);
             }
-            otel_config.tls_key = options.otel_setup.tls_key.value();
-            otel_config.tls_cert = options.otel_setup.tls_cert.value();
-            logger->info("Enabling OTEL TLS with cert {} and key {}", otel_config.tls_key, otel_config.tls_cert);
+            otel_config.tls = true;
+            otel_config.tls_ca = options.otel_setup.tls_ca.value_or("");
+            otel_config.tls_cert = options.otel_setup.tls_cert.value_or("");
+            otel_config.tls_key = options.otel_setup.tls_key.value_or("");
+            logger->info("Enabling OTEL TLS, trusting {}{}", otel_config.tls_ca.empty() ? "the system's CAs" : otel_config.tls_ca,
+                otel_config.tls_cert.empty() ? "" : fmt::format(", with client cert {} and key {}", otel_config.tls_cert, otel_config.tls_key));
         }
         otel_config.path = options.otel_setup.path.value();
         otel_config.endpoint = options.otel_setup.host.value();
