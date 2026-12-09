@@ -14,8 +14,9 @@ namespace visor::http {
 // HttpClient is the ONLY conan-libcurl user in the tree (grep-confirmed; the vendored
 // breakpad/sentry curl is a separate static copy with its own global state). The first
 // HttpClient — hence this init — is constructed only when an HTTP netprobe stream starts,
-// well after process/web-server startup. OpenSSL 3.x (the project's openssl/3.6.3) does
-// thread-safe, idempotent auto-init, so curl_global_init(CURL_GLOBAL_DEFAULT) initializing
+// well after process/web-server startup. OpenSSL 3.x built with threads (pktvisord will not
+// compile against one without; see HttpServer.h) does thread-safe, idempotent auto-init, so
+// curl_global_init(CURL_GLOBAL_DEFAULT) initializing
 // OpenSSL does not destructively race other OpenSSL users. curl_global_cleanup() is
 // intentionally omitted: it's a process-lifetime singleton; leaking it at exit is the
 // conventional choice.

@@ -113,14 +113,22 @@ jobs:
           CC=${{github.workspace}}/toolchain/bin/${{matrix.cc}}
           CXX=${{github.workspace}}/toolchain/bin/${{matrix.cxx}}
           LDFLAGS=${{matrix.ldflags}}
+          openssl/*:LDFLAGS=!
           EOF
+          # OpenSSL gets no LDFLAGS: its Configure turns thread support off when
+          # LDFLAGS has -static, and pktvisor uses OpenSSL from several threads.
+          # Other packages keep -static, so configure test programs still run on
+          # the x86_64 runner, which has no musl loader.
 
+      # Bump the key prefix whenever the host profile changes. The profile changes
+      # how packages are built but not their package_id, so a restored cache would
+      # keep the old builds.
       - name: Setup Conan Cache
         uses: actions/cache@v5
         with:
           path: ${{github.workspace}}/src/build/p/
-          key: conan-${{ runner.os }}-${{matrix.arch}}-${{ hashFiles('**/conanfile.py') }}
-          restore-keys: conan-${{ runner.os }}-${{matrix.arch}}-
+          key: conan-v2-${{ runner.os }}-${{matrix.arch}}-${{ hashFiles('**/conanfile.py') }}
+          restore-keys: conan-v2-${{ runner.os }}-${{matrix.arch}}-
 
       - name: Install dependencies
         working-directory: ${{github.workspace}}/src
