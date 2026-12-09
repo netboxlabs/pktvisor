@@ -31,6 +31,8 @@ class InputStream : public AbstractRunnableModule
 protected:
     typedef std::vector<std::string> ConfigsDefType;
     static constexpr uint8_t HEARTBEAT_INTERVAL = 30; // in seconds
+    // held shared while an event is delivered to _event_proxies, and through them to handlers: see
+    // wait_for_events_in_progress
     mutable std::shared_mutex _input_mutex;
     std::vector<std::unique_ptr<InputEventProxy>> _event_proxies;
 
@@ -75,6 +77,15 @@ public:
         for (auto const &proxy : _event_proxies) {
             proxy->policy_cb(policy, Action::RemovePolicy);
         }
+    }
+
+    // Returns once every event that was being delivered when it was called has been delivered. A handler that
+    // disconnected before the call is not called after it returns, and can be freed: a disconnect alone does not wait
+    // for a callback in progress. Every input delivers each event holding _input_mutex shared, so this takes it once
+    // exclusively.
+    void wait_for_events_in_progress() const
+    {
+        std::unique_lock lock(_input_mutex);
     }
 
     size_t policies_count() const

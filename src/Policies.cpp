@@ -100,10 +100,10 @@ std::vector<Policy *> PolicyManager::load(const YAML::Node &policy_yaml, bool si
         std::vector<std::pair<std::string, const InputEventProxy *>> added_proxies;
         // Undo everything this load did, one step at a time, so that a step that fails neither skips the rest
         // nor replaces the exception that started the rollback. stop() undoes a completed start; after a
-        // partial one, Policy::start has already stopped the handlers, and the input manager stops the inputs
-        // it removes. The policy is detached from the inputs it was attached to: a reused input outlives this
-        // load and must not keep counting it, and an input it reached but never joined is left alone, but for
-        // a filter this load added to it.
+        // partial one, Policy::start has already stopped the handlers. The inputs this load added are stopped
+        // before any handler is freed, and removed last. The policy is detached from the inputs it was attached
+        // to: a reused input outlives this load and must not keep counting it, and an input it reached but never
+        // joined is left alone, but for a filter this load added to it.
         auto rollback = [&]() {
             auto step = [&policy_name](auto &&undo) {
                 try {
@@ -140,6 +140,15 @@ std::vector<Policy *> PolicyManager::load(const YAML::Node &policy_yaml, bool si
                 });
                 // unregistered even if it did not stop, since its input is removed below
                 step([&] { module_remove(name); });
+            }
+            // before the handlers are freed: an input this load added that started before another failed to start
+            // may still be delivering events to its resources handler, which no policy has stopped. Only this load
+            // uses these inputs
+            for (auto &p : added_inputs) {
+                step([&] {
+                    auto [input, input_lock] = _registry->input_manager()->module_get_locked(p);
+                    input->stop();
+                });
             }
             for (auto &m : added_handlers) {
                 step([&] { _registry->handler_manager()->module_remove(m); });
@@ -494,6 +503,10 @@ void Policy::start()
                 mod->stop();
             }
         }
+        // the caller frees the handlers next, while an input started above may still be delivering an event to one
+        for (auto &input : _input_streams) {
+            input->wait_for_events_in_progress();
+        }
         throw;
     }
     _running = true;
@@ -520,6 +533,11 @@ void Policy::stop()
             spdlog::get("visor")->debug("policy [{}]: stopping handler instance: {}", _name, mod->name());
             mod->stop();
         }
+    }
+    // the caller frees the handlers next, while an input that other policies keep running may still be delivering an
+    // event to one
+    for (auto &input : _input_streams) {
+        input->wait_for_events_in_progress();
     }
     _running = false;
 }

@@ -30,6 +30,7 @@
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 #include <string_view>
+#include <thread>
 #include <yaml-cpp/yaml.h>
 
 using namespace visor;
@@ -1809,6 +1810,286 @@ TEST_CASE("A policy on two taps counts on a shared input only its handlers there
         CHECK(policies_after == before.first);
         CHECK(handlers_after == before.second);
     }
+}
+
+namespace {
+// An input that delivers one event after another, as a live input does: holding _input_mutex shared, as every
+// input does while it delivers an event.
+class BusyInput : public InputStream
+{
+    std::thread _thread;
+    std::atomic<bool> _stopping{false};
+
+public:
+    BusyInput()
+        : InputStream("busy")
+    {
+    }
+    ~BusyInput() override
+    {
+        stop();
+    }
+    std::string schema_key() const override
+    {
+        return "busy";
+    }
+    void info_json(json &) const override
+    {
+    }
+    std::unique_ptr<InputEventProxy> create_event_proxy(const Configurable &filter) override
+    {
+        return std::make_unique<InputEventProxy>(name(), filter);
+    }
+    void start() override
+    {
+        _running = true;
+        _thread = std::thread([this] {
+            while (!_stopping) {
+                {
+                    std::shared_lock lock(_input_mutex);
+                    for (auto &proxy : _event_proxies) {
+                        proxy->heartbeat_cb(timespec{});
+                    }
+                }
+                // the next event comes a little later, as the next packet does: with some read-write locks, such as
+                // musl's, a reader that takes the lock again at once can keep a writer, such as the stop, out for ever
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+    }
+    void stop() override
+    {
+        _stopping = true;
+        if (_thread.joinable()) {
+            _thread.join();
+        }
+        _running = false;
+    }
+};
+
+// An input that cannot start, as one whose device is missing.
+class FailingInput : public InputStream
+{
+public:
+    FailingInput()
+        : InputStream("failing")
+    {
+    }
+    std::string schema_key() const override
+    {
+        return "failing";
+    }
+    void info_json(json &) const override
+    {
+    }
+    std::unique_ptr<InputEventProxy> create_event_proxy(const Configurable &filter) override
+    {
+        return std::make_unique<InputEventProxy>(name(), filter);
+    }
+    void start() override
+    {
+        throw std::runtime_error("cannot start");
+    }
+    void stop() override
+    {
+    }
+};
+
+// A handler that disconnects while it is handling an event, as one does when the input delivers an event to it as
+// the policy stops it.
+class HandlingWhenStoppedHandler : public AbstractRunnableModule
+{
+    InputEventProxy *_proxy;
+    sigslot::connection _connection;
+
+public:
+    std::atomic<bool> handling{false};
+    std::atomic<uint64_t> events{0};
+
+    explicit HandlingWhenStoppedHandler(InputEventProxy *proxy)
+        : AbstractRunnableModule("handling_when_stopped")
+        , _proxy(proxy)
+    {
+    }
+    std::string schema_key() const override
+    {
+        return "handling_when_stopped";
+    }
+    void info_json(json &) const override
+    {
+    }
+    void start() override
+    {
+        _connection = _proxy->heartbeat_signal.connect([this](timespec) {
+            handling = true;
+            ++events;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            handling = false;
+        });
+        _running = true;
+    }
+    void stop() override
+    {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!handling && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        _connection.disconnect();
+        _running = false;
+    }
+};
+}
+
+// The caller frees a policy's handlers once the policy stops. An input that another policy keeps running can still be
+// delivering an event to one of them, since a disconnect does not wait for a callback in progress: the stop waits
+// for it.
+TEST_CASE("A policy that stops on a shared input waits for the events its handlers are handling", "[policies][concurrency]")
+{
+    // for the visor logger the policy writes to
+    CoreRegistry registry;
+    BusyInput input;
+    HandlingWhenStoppedHandler handler(input.add_event_proxy(Configurable()));
+    Policy leaving("leaving");
+    leaving.add_input_stream(&input);
+    leaving.add_module(&handler, input.name());
+    Policy staying("staying");
+    leaving.start();
+    input.add_policy(&leaving);
+    input.add_policy(&staying);
+
+    leaving.stop();
+    CHECK(handler.events > 0);
+    CHECK_FALSE(handler.handling);
+    auto events = handler.events.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(handler.events == events);
+
+    input.remove_policy(&staying);
+    input.stop();
+}
+
+// A start that fails stops the handlers it started, and the load that called it frees them, while an input it started
+// first may still be delivering an event to one of them.
+TEST_CASE("A policy whose start fails waits for the events its handlers are handling", "[policies][concurrency]")
+{
+    // for the visor logger the policy writes to
+    CoreRegistry registry;
+    BusyInput busy;
+    FailingInput failing;
+    HandlingWhenStoppedHandler handler(busy.add_event_proxy(Configurable()));
+    Policy policy("failing_start");
+    policy.add_input_stream(&busy);
+    policy.add_input_stream(&failing);
+    policy.add_module(&handler, busy.name());
+
+    CHECK_THROWS_AS(policy.start(), std::runtime_error);
+    CHECK(handler.events > 0);
+    CHECK_FALSE(handler.handling);
+    busy.stop();
+}
+
+namespace {
+// A mock input that, when it stops, records whether the resources handler on it had already been freed. The second
+// one to start fails, whichever tap the load takes first.
+class StopOrderMockInput : public input::mock::MockInputStream
+{
+    const CoreRegistry &_registry;
+    std::atomic<int> &_starts;
+    std::atomic<int> &_freed_first;
+
+public:
+    StopOrderMockInput(const std::string &name, const CoreRegistry &registry, std::atomic<int> &starts, std::atomic<int> &freed_first)
+        : MockInputStream(name)
+        , _registry(registry)
+        , _starts(starts)
+        , _freed_first(freed_first)
+    {
+    }
+    void start() override
+    {
+        if (++_starts == 2) {
+            throw std::runtime_error("mock error on start");
+        }
+        MockInputStream::start();
+    }
+    void stop() override
+    {
+        if (running() && !_registry.handler_manager()->module_exists(name() + "-resources")) {
+            ++_freed_first;
+        }
+        MockInputStream::stop();
+    }
+};
+
+class StopOrderMock : public input::mock::MockInputModulePlugin
+{
+    const CoreRegistry &_registry;
+
+public:
+    std::atomic<int> starts{0};
+    std::atomic<int> freed_first{0};
+
+    StopOrderMock(const std::string &alias, const CoreRegistry &registry)
+        : MockInputModulePlugin(alias)
+        , _registry(registry)
+    {
+    }
+    std::unique_ptr<InputStream> instantiate(const std::string name, const Configurable *config, const Configurable *filter) override
+    {
+        auto input = std::make_unique<StopOrderMockInput>(name, _registry, starts, freed_first);
+        input->config_merge(*config);
+        input->config_merge(*filter);
+        return input;
+    }
+};
+}
+
+auto policies_config_second_input_fails_to_start = R"(
+version: "1.0"
+
+visor:
+  taps:
+    first:
+      input_type: stop_order_mock
+      tags:
+        group: g1
+    second:
+      input_type: stop_order_mock
+      tags:
+        group: g1
+  policies:
+    two_inputs:
+      kind: collection
+      input:
+        tap_selector:
+          any:
+            - group: g1
+        input_type: stop_order_mock
+      handlers:
+        modules:
+          two_inputs_net:
+            type: net
+)";
+
+// A load starts the resources handler of each input it adds, then the policy, which starts the inputs. When one
+// input fails to start, another may already be delivering events to its resources handler, which no policy stops.
+// The rollback stops the inputs the load added before it frees any handler.
+TEST_CASE("A policy load whose input fails to start stops the inputs it added before freeing their handlers", "[policies][resources]")
+{
+    CoreRegistry registry;
+    visor::load_builtin_plugins(registry);
+    auto plugin = std::make_unique<StopOrderMock>("stop_order_mock", registry);
+    auto stop_order = plugin.get();
+    registry.add_input_plugin("stop_order_mock", "1.0", std::move(plugin));
+    registry.start(nullptr);
+
+    YAML::Node config = YAML::Load(policies_config_second_input_fails_to_start);
+    REQUIRE_NOTHROW(registry.tap_manager()->load(config["visor"]["taps"]));
+    REQUIRE_THROWS_WITH(registry.policy_manager()->load(config["visor"]["policies"]), Catch::Matchers::ContainsSubstring("mock error on start"));
+    CHECK_FALSE(registry.policy_manager()->module_exists("two_inputs"));
+    CHECK(stop_order->starts == 2);
+    CHECK(registry.input_manager()->module_get_keys().empty());
+    CHECK(stop_order->freed_first == 0);
 }
 
 TEST_CASE("Policies and Metrics", "[policies][metrics]")
