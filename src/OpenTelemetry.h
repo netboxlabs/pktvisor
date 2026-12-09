@@ -7,6 +7,7 @@
 #include "CallbackGuard.h"
 #include "HttpServer.h"
 #include <functional>
+#include <mutex>
 #include <timer.hpp>
 #ifdef __GNUC__
 #pragma GCC diagnostic push
@@ -43,6 +44,8 @@ class OpenTelemetry
     std::shared_ptr<timer::interval_handle> _timer_handle;
     // the tick uses this exporter, so the destructor waits for one in progress
     CallbackGuard _tick_guard;
+    // OnInterval can set the callback while a tick reads it
+    std::mutex _callback_mutex;
     std::function<bool(metrics::v1::ResourceMetrics &resource)> _callback;
 
 public:
@@ -58,7 +61,12 @@ public:
         auto path = config.path;
         _timer_handle = timer_thread.set_interval(std::chrono::seconds(config.interval_sec), _tick_guard.wrap([path, this] {
             _resource->clear_scope_metrics();
-            if (_callback && _callback(*_resource)) {
+            std::function<bool(metrics::v1::ResourceMetrics &resource)> callback;
+            {
+                std::lock_guard lock(_callback_mutex);
+                callback = _callback;
+            }
+            if (callback && callback(*_resource)) {
                 if (auto body_size = _request.ByteSizeLong(); body_size > sizeof(_request)) {
                     auto body = std::make_unique<char[]>(body_size);
                     _request.SerializeToArray(body.get(), body_size);
@@ -80,7 +88,8 @@ public:
 
     void OnInterval(std::function<bool(metrics::v1::ResourceMetrics &resource)> callback)
     {
-        _callback = callback;
+        std::lock_guard lock(_callback_mutex);
+        _callback = std::move(callback);
     }
 };
 }
