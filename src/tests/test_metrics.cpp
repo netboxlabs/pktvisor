@@ -1,4 +1,5 @@
 #include "AbstractMetricsManager.h"
+#include "tests/hangs_behind_events.h"
 
 #include <atomic>
 #include <map>
@@ -237,6 +238,21 @@ TEST_CASE("Merged windows written into one object keep every window", "[metrics]
     CHECK(together.size() == 2);
     CHECK(together.contains("first"));
     CHECK(together.contains("second"));
+}
+
+// A merge reads the bucket it merges, the live one included, while the packet thread records events on it.
+TEST_CASE("A merge does not hang behind events recorded on the bucket it reads", "[metrics][abstract][threads]")
+{
+    // left alive if the merge hangs: the blocked threads still use it
+    auto live = std::make_unique<TestMetricsBucket>();
+    bool hung = test::hangs_behind_events(live.get(), [bucket = live.get()] {
+        TestMetricsBucket merged;
+        merged.merge(*bucket);
+    });
+    if (hung) {
+        live.release();
+    }
+    CHECK_FALSE(hung);
 }
 
 TEST_CASE("Counter metrics", "[metrics][counter]")

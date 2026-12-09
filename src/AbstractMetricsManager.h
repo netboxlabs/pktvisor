@@ -87,6 +87,17 @@ private:
     bool _read_only = false;
     bool _recorded_stream = false;
 
+    // the caller holds _base_mutex: a second shared lock taken while a writer waits never returns
+    unsigned int _period_length_unlocked() const
+    {
+        if (_read_only || _recorded_stream) {
+            return _period_length;
+        }
+        timespec now;
+        timespec_get(&now, TIME_UTC);
+        return now.tv_sec - _start_tstamp.tv_sec;
+    }
+
 protected:
     const std::bitset<GROUP_SIZE> *_groups{nullptr};
 
@@ -125,12 +136,7 @@ public:
     unsigned int period_length() const
     {
         std::shared_lock r_lock(_base_mutex);
-        if (_read_only || _recorded_stream) {
-            return _period_length;
-        }
-        timespec now;
-        timespec_get(&now, TIME_UTC);
-        return now.tv_sec - _start_tstamp.tv_sec;
+        return _period_length_unlocked();
     }
 
     void set_start_tstamp(timespec stamp)
@@ -203,7 +209,7 @@ public:
             std::unique_lock w_lock(_base_mutex);
             _num_events += other._num_events;
             _num_samples += other._num_samples;
-            _period_length += other.period_length();
+            _period_length += other._period_length_unlocked();
             if (other._start_tstamp.tv_sec < _start_tstamp.tv_sec) {
                 _start_tstamp.tv_sec = other._start_tstamp.tv_sec;
             }
