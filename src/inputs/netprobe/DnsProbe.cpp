@@ -126,12 +126,12 @@ void DnsProbe::_close_attempt()
 
 void DnsProbe::_perform_dns_query()
 {
-    // built here rather than by uvw's connect(ip, port), which cuts an IPv6 address down to a 16-byte sockaddr; the
-    // address comes from pcpp's toString() or inet_ntop(), so it is one or the other
+    // built here rather than by uvw's connect(ip, port), which cuts an IPv6 address down to a 16-byte sockaddr. The
+    // address comes from pcpp's toString() or inet_ntop(), so it parses; one that did not would leave the unspecified
+    // address, which a connect takes as this host, so it fails the attempt below instead
     sockaddr_storage addr{};
-    if (uv_ip4_addr(_ip_str.c_str(), static_cast<int>(_dst_port), reinterpret_cast<sockaddr_in *>(&addr)) != 0) {
-        uv_ip6_addr(_ip_str.c_str(), static_cast<int>(_dst_port), reinterpret_cast<sockaddr_in6 *>(&addr));
-    }
+    bool parsed = uv_ip4_addr(_ip_str.c_str(), static_cast<int>(_dst_port), reinterpret_cast<sockaddr_in *>(&addr)) == 0
+        || uv_ip6_addr(_ip_str.c_str(), static_cast<int>(_dst_port), reinterpret_cast<sockaddr_in6 *>(&addr)) == 0;
 
     // a socket per attempt: a fresh source port, and a reply to an earlier attempt never reaches this one. uv_udp_init
     // creates no socket yet and cannot fail, so uvw's resource() returns the handle.
@@ -154,9 +154,9 @@ void DnsProbe::_perform_dns_query()
 
     // connected, so the kernel passes on only datagrams from the resolver's address and port. An address the socket
     // cannot reach fails the connect or the send, such as a link-local one with no interface.
-    if (_client->connect(reinterpret_cast<const sockaddr &>(addr)) != 0 || _client->recv() != 0 || !_send_query()) {
+    if (!parsed || _client->connect(reinterpret_cast<const sockaddr &>(addr)) != 0 || _client->recv() != 0 || !_send_query()) {
         _client->close();
-        _fail(ErrorType::ConnectFailure, TestType::DNS, _name);
+        _fail(parsed ? ErrorType::ConnectFailure : ErrorType::InvalidIp, TestType::DNS, _name);
         return;
     }
     _pending = true;
