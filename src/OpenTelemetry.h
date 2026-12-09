@@ -6,6 +6,7 @@
 
 #include "CallbackGuard.h"
 #include "HttpServer.h"
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <timer.hpp>
@@ -44,6 +45,8 @@ class OpenTelemetry
     std::shared_ptr<timer::interval_handle> _timer_handle;
     // the tick uses this exporter, so the destructor waits for one in progress
     CallbackGuard _tick_guard;
+    // set once the destructor has begun: a tick still collecting then starts no push
+    std::atomic<bool> _stopping{false};
     // OnInterval can set the callback while a tick reads it
     std::mutex _callback_mutex;
     std::function<bool(metrics::v1::ResourceMetrics &resource)> _callback;
@@ -66,7 +69,7 @@ public:
                 std::lock_guard lock(_callback_mutex);
                 callback = _callback;
             }
-            if (callback && callback(*_resource)) {
+            if (callback && callback(*_resource) && !_stopping) {
                 if (auto body_size = _request.ByteSizeLong(); body_size > sizeof(_request)) {
                     auto body = std::make_unique<char[]>(body_size);
                     _request.SerializeToArray(body.get(), body_size);
@@ -79,7 +82,9 @@ public:
     ~OpenTelemetry()
     {
         _timer_handle->cancel();
-        // a push in progress waits up to 300 seconds for the collector to answer: end it now
+        _stopping = true;
+        // end a push that waits for the collector to answer, for up to 300 seconds. One still connecting holds the
+        // client until its connection is made or times out, so this waits for it
         _client->stop();
         _tick_guard.cancel();
         _resource->clear_resource();
