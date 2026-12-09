@@ -694,6 +694,8 @@ void DnsMetricsBucket::to_json(json &j) const
 {
 
     bool live_rates = !read_only() && !recorded_stream();
+    // the packet thread adds directions to the live bucket, which a live window reads
+    std::shared_lock r_lock(_mutex);
     for (auto &dns : _dns) {
         group_enabled(group::DnsMetrics::Quantiles) ? dns.second.dnsRate.to_json(j[_dir_str.at(dns.first)]) : void();
     }
@@ -705,8 +707,6 @@ void DnsMetricsBucket::to_json(json &j) const
         num_events->to_json(j);
         num_samples->to_json(j);
     }
-
-    std::shared_lock r_lock(_mutex);
 
     group_enabled(group::DnsMetrics::Counters) ? _filtered.to_json(j) : void();
 
@@ -773,6 +773,8 @@ void DnsMetricsBucket::to_json(json &j) const
 
 void DnsMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels) const
 {
+    // the packet thread adds directions to the live bucket, which a live window reads
+    std::shared_lock r_lock(_mutex);
     for (auto &dns : _dns) {
         auto dir_labels = add_labels;
         dir_labels["direction"] = _dir_str.at(dns.first);
@@ -786,8 +788,6 @@ void DnsMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::LabelMap
         num_events->to_prometheus(ser, add_labels);
         num_samples->to_prometheus(ser, add_labels);
     }
-
-    std::shared_lock r_lock(_mutex);
 
     group_enabled(group::DnsMetrics::Counters) ? _filtered.to_prometheus(ser, add_labels) : void();
 
@@ -856,6 +856,8 @@ void DnsMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::LabelMap
 
 void DnsMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start_ts, timespec &end_ts, Metric::LabelMap add_labels) const
 {
+    // the packet thread adds directions to the live bucket, which a live window reads
+    std::shared_lock r_lock(_mutex);
     for (auto &dns : _dns) {
         auto dir_labels = add_labels;
         dir_labels["direction"] = _dir_str.at(dns.first);
@@ -869,8 +871,6 @@ void DnsMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, timesp
         num_events->to_opentelemetry(scope, start_ts, end_ts, add_labels);
         num_samples->to_opentelemetry(scope, start_ts, end_ts, add_labels);
     }
-
-    std::shared_lock r_lock(_mutex);
 
     group_enabled(group::DnsMetrics::Counters) ? _filtered.to_opentelemetry(scope, start_ts, end_ts, add_labels) : void();
 
