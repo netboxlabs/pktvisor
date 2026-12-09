@@ -33,11 +33,15 @@ class TlsCollector
     int _port{0};
 
 public:
-    // with a client_ca, the collector takes only pushes from an exporter that presents a certificate it signed
-    explicit TlsCollector(const TestPki::Identity &identity, const char *client_ca = nullptr)
+    // with a client_ca, the collector takes only pushes from an exporter that presents a certificate it signed; with a
+    // max_version, such as TLS1_2_VERSION, it speaks no later TLS
+    explicit TlsCollector(const TestPki::Identity &identity, const char *client_ca = nullptr, int max_version = 0)
         : _server(identity.cert.c_str(), identity.key.c_str(), client_ca)
     {
         REQUIRE(_server.is_valid());
+        if (max_version) {
+            REQUIRE(SSL_CTX_set_max_proto_version(static_cast<SSL_CTX *>(_server.tls_context()), max_version) == 1);
+        }
         _server.Post("/v1/metrics", [this](const httplib::Request &, httplib::Response &res) {
             {
                 std::lock_guard lock(_mutex);
@@ -440,6 +444,20 @@ TEST_CASE("An OpenTelemetry exporter set up for TLS presents its certificate to 
         // the collector refuses it after the handshake, which fails the push one way or another
         CHECK(refused(collector, *sink, ""));
     }
+}
+
+// Before TLS 1.3, the collector refuses a missing client certificate during the handshake, so the exporter's TLS
+// connection fails, but the collector does speak TLS.
+TEST_CASE("An OpenTelemetry exporter set up for TLS says why a TLS 1.2 collector that wants a certificate refuses it", "[opentelemetry][tls]")
+{
+    TestPki pki;
+    auto ca = pki.ca();
+    TlsCollector collector(pki.issue("collector", "IP:127.0.0.1"), ca.c_str(), TLS1_2_VERSION);
+    auto [logger, sink] = CaptureSink::logger();
+    auto otel = std::make_unique<OpenTelemetry>(collector.config(ca), logger);
+    otel->OnInterval(add_metric);
+    CHECK(refused(collector, *sink, "SSL connection failed: ssl/tls alert handshake failure"));
+    CHECK(sink->count("serve TLS") == 0);
 }
 
 TEST_CASE("An OpenTelemetry exporter set up for TLS pushes nothing to a collector it cannot verify", "[opentelemetry][tls]")

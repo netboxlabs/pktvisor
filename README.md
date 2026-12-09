@@ -242,7 +242,7 @@ or
       --prom-instance ID                    Optionally set the 'instance' label to given ID
     OpenTelemetry Options
       --otel                                Enable OpenTelemetry OTLP exporter over HTTP(S)
-      --otel-host HOST                      Set OTEL destination IP where the data will be pushed to (default: localhost)
+      --otel-host HOST                      Set OTEL destination host or IP where the data will be pushed to (default: localhost)
       --otel-path PATH                      Set OTEL destination URL path (default: /v1/metrics)
       --otel-port PORT                      Set OTEL destination port number (default: 4318)
       --otel-interval N                     How often, in seconds, the exporter checks for closed windows to push. Each
@@ -619,7 +619,8 @@ With `--otel-tls`, it pushes over HTTPS and verifies the collector:
   `--otel-tls-ca`. `pktvisord` then trusts only the CAs in that file.
 * For a collector that asks for a client certificate, give one with `--otel-tls-cert`, and its key with
   `--otel-tls-key`. `pktvisord` sends it only to a collector it has verified.
-* A CA, certificate or key file that `pktvisord` cannot use stops it at startup, with the file's name.
+* A CA, certificate or key file that `pktvisord` cannot use stops it at startup, with the file's name. There is no
+  option for a key's passphrase.
 
 ```shell
 pktvisord --otel --otel-tls --otel-host collector.example \
@@ -641,9 +642,10 @@ visor:
     otel_tls_ca: /etc/pktvisor/collector-ca.pem
 ```
 
-A push waits up to 5 seconds to connect, TLS handshake included, and up to 10 seconds for the collector's answer. A
-push that fails is not retried, and its window is lost. `pktvisord` logs the first push that fails, with the reason,
-and the first push that succeeds after it.
+Each wait in a push has a limit: 5 seconds to connect, and for each step of the TLS handshake; 10 seconds for each send,
+and for each wait for the collector's answer or for it to close the TLS connection. A collector that sends a little at a
+time can hold a push longer. A push that fails is not retried, and its window is lost. `pktvisord` logs the first push
+that fails, with the reason, and the first push that succeeds after it.
 
 A connect that times out does not go on to the host's next address. If `--otel-host` is a name whose first address,
 often an IPv6 one, drops packets, every push fails: give `--otel-host` an address that answers.

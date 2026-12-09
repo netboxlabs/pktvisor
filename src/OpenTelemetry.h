@@ -140,10 +140,14 @@ class OpenTelemetry
             if (result.error() == httplib::Error::SSLServerVerification) {
                 failure += fmt::format(": {}", X509_verify_cert_error_string(static_cast<long>(result.ssl_backend_error())));
             } else if (result.error() == httplib::Error::SSLConnection) {
-                if (auto reason = ERR_reason_error_string(static_cast<unsigned long>(result.ssl_backend_error()))) {
+                auto code = static_cast<unsigned long>(result.ssl_backend_error());
+                if (auto reason = ERR_reason_error_string(code)) {
                     failure += fmt::format(": {}", reason);
                 }
-                failure += " (does the collector serve TLS on this port?)";
+                // the collector answered the handshake with something other than TLS, or did not answer it
+                if (code == 0 || (ERR_GET_LIB(code) == ERR_LIB_SSL && ERR_GET_REASON(code) == SSL_R_WRONG_VERSION_NUMBER)) {
+                    failure += " (does the collector serve TLS on this port?)";
+                }
             }
         } else if (result->status < 200 || result->status > 299) {
             failure = fmt::format("status {}", result->status);

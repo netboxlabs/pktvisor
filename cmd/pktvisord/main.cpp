@@ -93,7 +93,7 @@ static const char USAGE[] =
       --prom-instance ID                    Optionally set the 'instance' label to given ID
     OpenTelemetry Options
       --otel                                Enable OpenTelemetry OTLP exporter over HTTP(S)
-      --otel-host HOST                      Set OTEL destination IP where the data will be pushed to (default: localhost)
+      --otel-host HOST                      Set OTEL destination host or IP where the data will be pushed to (default: localhost)
       --otel-path PATH                      Set OTEL destination URL path (default: /v1/metrics)
       --otel-port PORT                      Set OTEL destination port number (default: 4318)
       --otel-interval N                     How often, in seconds, the exporter checks for closed windows to push. Each
@@ -354,22 +354,27 @@ void fill_cmd_options(std::map<std::string, docopt::value> args, CmdOptions &opt
         options.otel_setup.interval = 5;
     }
 
+    // a key with no value, such as a template's unset variable, is null, which would read as the file "null"
+    auto file_setting = [&config](const char *key) {
+        return config[key].IsNull() ? std::string() : config[key].as<std::string>();
+    };
+
     if (args["--otel-tls-ca"]) {
         options.otel_setup.tls_ca = args["--otel-tls-ca"].asString();
     } else if (config["otel_tls_ca"]) {
-        options.otel_setup.tls_ca = config["otel_tls_ca"].as<std::string>();
+        options.otel_setup.tls_ca = file_setting("otel_tls_ca");
     }
 
     if (args["--otel-tls-cert"]) {
         options.otel_setup.tls_cert = args["--otel-tls-cert"].asString();
     } else if (config["otel_tls_cert"]) {
-        options.otel_setup.tls_cert = config["otel_tls_cert"].as<std::string>();
+        options.otel_setup.tls_cert = file_setting("otel_tls_cert");
     }
 
     if (args["--otel-tls-key"]) {
         options.otel_setup.tls_key = args["--otel-tls-key"].asString();
     } else if (config["otel_tls_key"]) {
-        options.otel_setup.tls_key = config["otel_tls_key"].as<std::string>();
+        options.otel_setup.tls_key = file_setting("otel_tls_key");
     }
 
     options.module.list = (config["module_list"] && config["module_list"].as<bool>()) || args["--module-list"].asBool();
