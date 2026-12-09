@@ -17,7 +17,6 @@
 #include <optional>
 #include <shared_mutex>
 #include <sstream>
-#include <unordered_map>
 
 namespace visor {
 
@@ -303,11 +302,6 @@ private:
     timespec _next_shift_tstamp;
 
     /**
-     * simple cache for json results
-     */
-    mutable std::unordered_map<unsigned int, std::pair<std::chrono::high_resolution_clock::time_point, json>> _mergeResultCache;
-
-    /**
      * manage the time window
      * @param stamp time stamp of the event
      */
@@ -377,7 +371,6 @@ private:
 
 public:
     static const unsigned int PERIOD_SEC = METRICS_PERIOD_SEC;
-    static const unsigned int MERGE_CACHE_TTL_MS = 1000;
 
 protected:
     /**
@@ -730,18 +723,7 @@ public:
             return;
         }
 
-        auto cached = _mergeResultCache.find(period);
-        if (cached != _mergeResultCache.end()) {
-            // cached results, make sure still valid
-            auto t_diff = std::chrono::high_resolution_clock::now() - cached->second.first;
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(t_diff).count() < MERGE_CACHE_TTL_MS) {
-                j = cached->second.second;
-            } else {
-                // expire
-                _mergeResultCache.erase(period);
-            }
-        }
-
+        // each read merges afresh: readers hold the locks only shared, so a read changes nothing the manager holds
         MetricsBucketClass merged;
         if (_recorded_stream) {
             merged.set_recorded_stream();
@@ -759,8 +741,6 @@ public:
         j[key]["period"]["length"] = merged.period_length();
 
         merged.to_json(j[key]);
-
-        _mergeResultCache[period] = std::make_pair(std::chrono::high_resolution_clock::now(), j);
     }
 
     std::unique_ptr<AbstractMetricsBucket> simple_merge(AbstractMetricsBucket *bucket, uint64_t period)

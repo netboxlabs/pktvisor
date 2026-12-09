@@ -1,5 +1,11 @@
 #include "AbstractMetricsManager.h"
 
+#include <atomic>
+#include <map>
+#include <string>
+#include <thread>
+#include <vector>
+
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 
@@ -140,6 +146,97 @@ TEST_CASE("Abstract metrics manager", "[metrics][abstract]")
     {
         CHECK_THROWS_WITH(manager->multiple_merge(nullptr, 0), "invalid metrics period, specify [2, 1]");
     }
+}
+
+namespace {
+// a window with many values, so that copying its JSON takes long enough for readers at once to overlap
+class WideMetricsBucket final : public AbstractMetricsBucket
+{
+public:
+    void specialized_merge(const AbstractMetricsBucket &, Metric::Aggregate)
+    {
+    }
+    void to_json(json &j) const
+    {
+        for (int i = 0; i < 1000; ++i) {
+            j["values"][std::to_string(i)] = i;
+        }
+    }
+    void to_prometheus(PrometheusSerializer &, Metric::LabelMap = {}) const
+    {
+    }
+    void to_opentelemetry(metrics::v1::ScopeMetrics &, timespec &, timespec &, Metric::LabelMap) const
+    {
+    }
+    void update_topn_metrics(size_t, uint64_t)
+    {
+    }
+};
+
+class WideMetricsManager : public AbstractMetricsManager<WideMetricsBucket>
+{
+public:
+    explicit WideMetricsManager(const Configurable *window_config)
+        : AbstractMetricsManager(window_config)
+    {
+    }
+};
+}
+
+// Merged windows are read holding the manager's locks shared, so the JSON API, the CLI and a policy's metrics can
+// ask for them at once. Each reader gets the merge it would get alone.
+TEST_CASE("Merged windows read by several readers at once", "[metrics][abstract][threads]")
+{
+    visor::Config c;
+    c.config_set<uint64_t>("num_periods", 5);
+    WideMetricsManager manager(&c);
+    std::map<uint64_t, json> expected;
+    for (uint64_t period = 2; period <= 5; ++period) {
+        json j;
+        manager.window_merged_json(j, "metrics", period);
+        expected[period] = j["metrics"]["values"];
+        REQUIRE(expected[period].size() == 1000);
+    }
+
+    std::atomic<int> wrong{0};
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 8; ++r) {
+        readers.emplace_back([&, r] {
+            for (int i = 0; i < 200; ++i) {
+                uint64_t period = 2 + (r + i) % 4;
+                json j;
+                manager.window_merged_json(j, "metrics", period);
+                // the period block holds the window's length so far, which grows each second
+                if (j["metrics"]["values"] != expected.at(period)) {
+                    ++wrong;
+                }
+            }
+        });
+    }
+    for (auto &reader : readers) {
+        reader.join();
+    }
+    CHECK(wrong.load() == 0);
+}
+
+// The default window endpoint has each handler of the policy write its merged window into one object, under its own
+// key. A handler read on its own just before, as the policy endpoint reads each one, takes nothing out of it.
+TEST_CASE("Merged windows written into one object keep every window", "[metrics][abstract]")
+{
+    visor::Config c;
+    c.config_set<uint64_t>("num_periods", 5);
+    WideMetricsManager first(&c);
+    WideMetricsManager second(&c);
+    json alone;
+    first.window_merged_json(alone["first"], "first", 2);
+    second.window_merged_json(alone["second"], "second", 2);
+
+    json together;
+    first.window_merged_json(together, "first", 2);
+    second.window_merged_json(together, "second", 2);
+    CHECK(together.size() == 2);
+    CHECK(together.contains("first"));
+    CHECK(together.contains("second"));
 }
 
 TEST_CASE("Counter metrics", "[metrics][counter]")
