@@ -36,7 +36,7 @@ visor::CoreServer::CoreServer(CoreRegistry *r, std::shared_ptr<spdlog::logger> l
     _registry->start(&_svr);
 
     if (otel_config.enable) {
-        _otel = std::make_unique<OpenTelemetry>(otel_config);
+        _otel = std::make_unique<OpenTelemetry>(otel_config, _logger);
     }
 
     _setup_routes(prom_config);

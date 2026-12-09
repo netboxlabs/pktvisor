@@ -58,6 +58,11 @@ class OpenTelemetry
     // OnInterval can set the callback while a tick reads it
     std::mutex _callback_mutex;
     std::function<bool(metrics::v1::ResourceMetrics &resource)> _callback;
+    std::shared_ptr<spdlog::logger> _logger;
+    // host:port, for the log
+    std::string _target;
+    // whether the last push failed; only the tick reads and writes it
+    bool _failing{false};
 
     // With TLS, the client verifies the collector's certificate, and that it names config.endpoint, against
     // config.tls_ca or the system's trusted CAs. It throws on a file it cannot use, so a bad setup stops at start.
@@ -88,6 +93,31 @@ class OpenTelemetry
         return client;
     }
 
+    // Logs the first push that fails, and the first that succeeds after it, so a collector that is down or refuses the
+    // exporter, such as one whose certificate it cannot verify, shows in the log without a line for every push.
+    void report(const httplib::Result &result)
+    {
+        if (_stopping) {
+            // the destructor ends the push in progress
+            return;
+        }
+        std::string failure;
+        if (!result) {
+            failure = httplib::to_string(result.error());
+            if (result.error() == httplib::Error::SSLServerVerification) {
+                failure += fmt::format(": {}", X509_verify_cert_error_string(static_cast<long>(result.ssl_backend_error())));
+            }
+        } else if (result->status < 200 || result->status > 299) {
+            failure = fmt::format("status {}", result->status);
+        }
+        if (_logger && !failure.empty() && !_failing) {
+            _logger->warn("OpenTelemetry push to {} failed: {}. Later pushes that fail are not logged until one succeeds", _target, failure);
+        } else if (_logger && failure.empty() && _failing) {
+            _logger->info("OpenTelemetry push to {} succeeded again", _target);
+        }
+        _failing = !failure.empty();
+    }
+
     static bool has_certificate(X509_STORE *store)
     {
         auto certs = X509_STORE_get1_all_certs(store);
@@ -97,8 +127,10 @@ class OpenTelemetry
     }
 
 public:
-    OpenTelemetry(const OtelConfig &config)
+    OpenTelemetry(const OtelConfig &config, std::shared_ptr<spdlog::logger> logger = nullptr)
         : _client(make_client(config))
+        , _logger(std::move(logger))
+        , _target(fmt::format("{}:{}", config.endpoint, config.port_number))
     {
         // Stopping the client cannot end a push that is still connecting, and with TLS the handshake is part of
         // connecting, so the destructor waits for it: 5 seconds outlasts two lost SYNs or a lost handshake packet.
@@ -122,7 +154,7 @@ public:
                 if (auto body_size = _request.ByteSizeLong(); body_size > sizeof(_request)) {
                     auto body = std::make_unique<char[]>(body_size);
                     _request.SerializeToArray(body.get(), body_size);
-                    auto result = _client->Post(path, body.get(), body_size, BIN_CONTENT_TYPE);
+                    report(_client->Post(path, body.get(), body_size, BIN_CONTENT_TYPE));
                 }
             }
         }));

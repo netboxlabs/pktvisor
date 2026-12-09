@@ -1,4 +1,5 @@
 #include "OpenTelemetry.h"
+#include "capture_sink.h"
 
 #include <atomic>
 #include <chrono>
@@ -191,4 +192,32 @@ TEST_CASE("An OpenTelemetry exporter destroyed while it prepares a push does not
     CHECK(destroyed_within_5_seconds(otel, destroyer));
     collector.answer();
     destroyer.join();
+}
+
+// A collector that is down logs once, not once a push, and once it is back the exporter says so.
+TEST_CASE("An OpenTelemetry exporter logs the first push that fails and the first that succeeds after it", "[opentelemetry]")
+{
+    httplib::Server server;
+    std::atomic<int> pushes{0};
+    server.Post("/v1/metrics", [&pushes](const httplib::Request &, httplib::Response &res) {
+        res.status = ++pushes <= 2 ? 503 : 200;
+    });
+    auto port = server.bind_to_any_port("127.0.0.1");
+    std::thread listener([&server] { server.listen_after_bind(); });
+    {
+        OtelConfig config;
+        config.endpoint = "127.0.0.1";
+        config.port_number = static_cast<uint32_t>(port);
+        config.interval_sec = 1;
+        auto [logger, sink] = visor::test::CaptureSink::logger();
+        auto otel = std::make_unique<OpenTelemetry>(config, logger);
+        otel->OnInterval(add_metric);
+        CHECK(sink->wait_for("succeeded again", std::chrono::seconds(10)));
+        otel.reset();
+        CHECK(sink->count(fmt::format("OpenTelemetry push to 127.0.0.1:{} failed: status 503", port)) == 1);
+        CHECK(sink->count("succeeded again") == 1);
+        CHECK(pushes >= 3);
+    }
+    server.stop();
+    listener.join();
 }

@@ -1,4 +1,5 @@
 #include "OpenTelemetry.h"
+#include "capture_sink.h"
 #include "test_pki.h"
 
 #include <atomic>
@@ -13,6 +14,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 using namespace visor;
+using visor::test::CaptureSink;
 using visor::test::TestPki;
 
 namespace {
@@ -68,6 +70,12 @@ public:
         std::unique_lock lock(_mutex);
         return _pushed.wait_for(lock, timeout, [this] { return _pushes > 0; });
     }
+
+    int pushes()
+    {
+        std::lock_guard lock(_mutex);
+        return _pushes;
+    }
 };
 
 // A collector whose kernel takes the connection but which never accepts it, so it never answers a TLS handshake.
@@ -122,9 +130,15 @@ bool add_metric(metrics::v1::ResourceMetrics &resource)
     return true;
 }
 
-// the exporter pushes once a second, so it has tried twice by then
-constexpr std::chrono::milliseconds TWO_PUSHES{2500};
+// the exporter pushes once a second
 constexpr std::chrono::milliseconds FIRST_PUSH{5000};
+
+// Whether the exporter logs that its push to the collector failed, holding reason, and the collector got nothing.
+bool refused(TlsCollector &collector, CaptureSink &sink, const std::string &reason)
+{
+    auto logged = sink.wait_for("failed: " + reason, FIRST_PUSH);
+    return logged && collector.pushes() == 0;
+}
 
 }
 
@@ -154,36 +168,39 @@ TEST_CASE("An OpenTelemetry exporter set up for TLS presents its certificate to 
     }
     SECTION("without one")
     {
-        auto otel = std::make_unique<OpenTelemetry>(config);
+        auto [logger, sink] = CaptureSink::logger();
+        auto otel = std::make_unique<OpenTelemetry>(config, logger);
         otel->OnInterval(add_metric);
-        CHECK_FALSE(collector.pushed_within(TWO_PUSHES));
+        // the collector refuses it after the handshake, which fails the push one way or another
+        CHECK(refused(collector, *sink, ""));
     }
 }
 
 TEST_CASE("An OpenTelemetry exporter set up for TLS pushes nothing to a collector it cannot verify", "[opentelemetry][tls]")
 {
     TestPki pki;
+    auto [logger, sink] = CaptureSink::logger();
     SECTION("signed by a CA it does not trust")
     {
         TestPki other;
         TlsCollector collector(pki.issue("collector", "IP:127.0.0.1"));
-        auto otel = std::make_unique<OpenTelemetry>(collector.config(other.ca()));
+        auto otel = std::make_unique<OpenTelemetry>(collector.config(other.ca()), logger);
         otel->OnInterval(add_metric);
-        CHECK_FALSE(collector.pushed_within(TWO_PUSHES));
+        CHECK(refused(collector, *sink, "SSL server verification failed: unable to get local issuer certificate"));
     }
     SECTION("signed by a private CA, with no CA given: the system's CAs do not include it")
     {
         TlsCollector collector(pki.issue("collector", "IP:127.0.0.1"));
-        auto otel = std::make_unique<OpenTelemetry>(collector.config(""));
+        auto otel = std::make_unique<OpenTelemetry>(collector.config(""), logger);
         otel->OnInterval(add_metric);
-        CHECK_FALSE(collector.pushed_within(TWO_PUSHES));
+        CHECK(refused(collector, *sink, "SSL server verification failed: unable to get local issuer certificate"));
     }
     SECTION("whose certificate names another host")
     {
         TlsCollector collector(pki.issue("collector", "IP:127.0.0.2"));
-        auto otel = std::make_unique<OpenTelemetry>(collector.config(pki.ca()));
+        auto otel = std::make_unique<OpenTelemetry>(collector.config(pki.ca()), logger);
         otel->OnInterval(add_metric);
-        CHECK_FALSE(collector.pushed_within(TWO_PUSHES));
+        CHECK(refused(collector, *sink, "SSL server hostname verification failed"));
     }
 }
 
