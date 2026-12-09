@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -78,6 +79,38 @@ public:
     }
 };
 
+// A socket that listens on 127.0.0.1, on a port of its own. A write to a connection its peer shut down raises SIGPIPE,
+// which pktvisord ignores (httplib::Server does), so do so here too.
+socket_t listen_on_loopback(int &port)
+{
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_IGN);
+#endif
+    auto sock = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(sock != INVALID_SOCKET);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE(::bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+    REQUIRE(::listen(sock, 8) == 0);
+    socklen_t len = sizeof(addr);
+    REQUIRE(::getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &len) == 0);
+    port = ntohs(addr.sin_port);
+    return sock;
+}
+
+void close_socket(socket_t &sock)
+{
+    if (sock != INVALID_SOCKET) {
+#ifdef _WIN32
+        closesocket(sock);
+#else
+        ::close(sock);
+#endif
+        sock = INVALID_SOCKET;
+    }
+}
+
 // A collector whose kernel takes the connection but which never accepts it, so it never answers a TLS handshake.
 class UnansweredListener
 {
@@ -87,16 +120,7 @@ class UnansweredListener
 public:
     UnansweredListener()
     {
-        _sock = ::socket(AF_INET, SOCK_STREAM, 0);
-        REQUIRE(_sock != INVALID_SOCKET);
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        REQUIRE(::bind(_sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
-        REQUIRE(::listen(_sock, 8) == 0);
-        socklen_t len = sizeof(addr);
-        REQUIRE(::getsockname(_sock, reinterpret_cast<sockaddr *>(&addr), &len) == 0);
-        _port = ntohs(addr.sin_port);
+        _sock = listen_on_loopback(_port);
     }
 
     ~UnansweredListener()
@@ -107,19 +131,113 @@ public:
     // Closing the listener resets the connection it never accepted, which ends a handshake still waiting on it.
     void close()
     {
-        if (_sock != INVALID_SOCKET) {
-#ifdef _WIN32
-            closesocket(_sock);
-#else
-            ::close(_sock);
-#endif
-            _sock = INVALID_SOCKET;
-        }
+        close_socket(_sock);
     }
 
     int port() const
     {
         return _port;
+    }
+};
+
+// A collector that answers one push over TLS, then keeps the connection open and sends nothing more until released:
+// no close_notify, and no close. The exporter closes its connection after each push: it sends its close_notify, then
+// waits for the collector's.
+class LingeringCollector
+{
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> _ctx{SSL_CTX_new(TLS_server_method()), SSL_CTX_free};
+    socket_t _listener{INVALID_SOCKET};
+    int _port{0};
+    std::promise<bool> _closing;
+    std::promise<void> _release;
+    bool _released{false};
+    std::thread _thread;
+
+    // reads the request's head and its body, which has a Content-Length and no Expect: 100-continue at this size
+    static bool read_request(SSL *ssl)
+    {
+        std::string request;
+        char buf[4096];
+        size_t head_end;
+        while ((head_end = request.find("\r\n\r\n")) == std::string::npos) {
+            auto n = SSL_read(ssl, buf, sizeof(buf));
+            if (n <= 0) {
+                return false;
+            }
+            request.append(buf, static_cast<size_t>(n));
+        }
+        auto length_at = request.find("Content-Length: ");
+        size_t length = length_at == std::string::npos ? 0 : std::stoul(request.substr(length_at + 16));
+        while (request.size() < head_end + 4 + length) {
+            auto n = SSL_read(ssl, buf, sizeof(buf));
+            if (n <= 0) {
+                return false;
+            }
+            request.append(buf, static_cast<size_t>(n));
+        }
+        return true;
+    }
+
+public:
+    explicit LingeringCollector(const TestPki::Identity &identity)
+    {
+        REQUIRE(SSL_CTX_use_certificate_chain_file(_ctx.get(), identity.cert.c_str()) == 1);
+        REQUIRE(SSL_CTX_use_PrivateKey_file(_ctx.get(), identity.key.c_str(), SSL_FILETYPE_PEM) == 1);
+        _listener = listen_on_loopback(_port);
+        _thread = std::thread([this, released = _release.get_future()] {
+            auto conn = ::accept(_listener, nullptr, nullptr);
+            if (conn == INVALID_SOCKET) {
+                return;
+            }
+            auto ssl = SSL_new(_ctx.get());
+            SSL_set_fd(ssl, static_cast<int>(conn));
+            if (SSL_accept(ssl) == 1 && read_request(ssl)) {
+                const std::string answer = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                SSL_write(ssl, answer.data(), static_cast<int>(answer.size()));
+                // the exporter's close_notify: it is now waiting for the collector's
+                char byte;
+                auto read = SSL_read(ssl, &byte, 1);
+                _closing.set_value(read == 0 && SSL_get_error(ssl, read) == SSL_ERROR_ZERO_RETURN);
+                released.wait();
+            } else {
+                _closing.set_value(false);
+            }
+            SSL_free(ssl);
+            close_socket(conn);
+        });
+    }
+
+    ~LingeringCollector()
+    {
+        release();
+        _thread.join();
+        close_socket(_listener);
+    }
+
+    OtelConfig config(const std::string &ca) const
+    {
+        OtelConfig config;
+        config.endpoint = "127.0.0.1";
+        config.port_number = static_cast<uint32_t>(_port);
+        config.interval_sec = 1;
+        config.tls = true;
+        config.tls_ca = ca;
+        return config;
+    }
+
+    // whether the exporter took the answer and began to close the connection
+    bool wait_for_close()
+    {
+        return _closing.get_future().get();
+    }
+
+    // closes the connection, which ends a TLS close still waiting on it
+    void release()
+    {
+        if (!_released) {
+            _released = true;
+            _release.set_value();
+        }
     }
 };
 
@@ -239,6 +357,29 @@ TEST_CASE("An OpenTelemetry exporter destroyed during a TLS handshake the collec
     CHECK(*destroyed);
     // an exporter that waits for the handshake longer returns once the connection is reset
     listener.close();
+    destroyer.join();
+}
+
+// Closing a TLS connection waits for the collector's close_notify, up to the read timeout, and stopping the client
+// cannot end that wait.
+TEST_CASE("An OpenTelemetry exporter destroyed while it closes a TLS connection the collector keeps open returns within 13 seconds", "[opentelemetry][tls][threads]")
+{
+    TestPki pki;
+    LingeringCollector collector(pki.issue("collector", "IP:127.0.0.1"));
+    auto otel = std::make_unique<OpenTelemetry>(collector.config(pki.ca()));
+    otel->OnInterval(add_metric);
+    REQUIRE(collector.wait_for_close());
+    auto destroyed = std::make_shared<std::atomic<bool>>(false);
+    std::thread destroyer([&otel, destroyed] {
+        otel.reset();
+        *destroyed = true;
+    });
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(13);
+    while (!*destroyed && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(*destroyed);
+    collector.release();
     destroyer.join();
 }
 

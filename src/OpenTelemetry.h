@@ -132,14 +132,16 @@ public:
         , _logger(std::move(logger))
         , _target(fmt::format("{}:{}", config.endpoint, config.port_number))
     {
-        // Stopping the client cannot end a push that is still connecting, and with TLS the handshake is part of
-        // connecting, so the destructor waits for it: 5 seconds outlasts two lost SYNs or a lost handshake packet.
-        // Stopping does end a write or a read at once, so those can wait longer: through a packet lost twice, and for
-        // a collector that answers only once its own export, retried once, is done. That keeps a push well within the
-        // minute a closed window waits to be pushed. httplib's defaults are 300 seconds to connect and to read.
+        // The destructor waits for a push it cannot stop. Stopping the client does not end a push that is connecting,
+        // and with TLS the handshake is part of that: each wait in it gives up after the connection timeout, which
+        // outlasts two lost SYNs or a lost handshake packet. Nor does it end the TLS close after the answer, which
+        // waits for the collector's close_notify up to the read timeout. Stopping ends a write or a wait for the answer
+        // at once. 10 seconds covers a packet lost twice, and is how long OpenTelemetry SDKs wait for a whole export by
+        // default, so collectors answer within it. A push stays well within the minute a closed window waits to be
+        // pushed. The DNS lookup has no timeout. httplib's defaults are 300 seconds to connect and to read.
         _client->set_connection_timeout(5);
         _client->set_write_timeout(10);
-        _client->set_read_timeout(30);
+        _client->set_read_timeout(10);
         _resource = _request.add_resource_metrics();
         static timer timer_thread{std::chrono::seconds(config.interval_sec)};
         auto path = config.path;
@@ -164,10 +166,10 @@ public:
     {
         _timer_handle->cancel();
         _stopping = true;
-        // A push waits up to 30 seconds for the collector to answer. Stopping the client ends the push in progress,
+        // A push waits up to 10 seconds for the collector to answer. Stopping the client ends the push in progress,
         // but not one that a tick past the _stopping check starts after it, so stop it until the tick is done. A push
-        // that is still connecting holds the client until its connection is made or times out after 5 seconds, so this
-        // waits for it.
+        // that is connecting, or closing its TLS connection, holds the client until that is done or times out (see the
+        // constructor), so this waits for it.
         _client->stop();
         while (!_tick_guard.try_cancel_for(std::chrono::milliseconds(50))) {
             _client->stop();
