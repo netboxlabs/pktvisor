@@ -64,17 +64,13 @@ bool DohProbe::start(std::shared_ptr<uvw::loop> io_loop)
     if (_init || _url.empty()) {
         return false;
     }
-    // Build the DNS query once (qname/qtype are stream-fixed). qname/qtype were validated at config
-    // time, but guard the build so a bad name can never yield a zero-question probe.
+    // Build the DNS query once (qname/qtype are stream-fixed). qname/qtype were validated at config time.
     _qtype_code = visor::lib::dns::QTypeNumbers.at(_qtype);
     // pcpp encodes/decodes the DNS root as an empty name (a single 0x00), not "." — so build the
     // query (and later compare the echoed question) using "" for the root.
     _wire_qname = dns_wire_qname(_qname);
     // transaction ID 0, per RFC 8484 §4.1
     _query_wire = build_dns_query(_wire_qname, _qtype_code);
-    if (_query_wire.empty()) {
-        throw NetProbeException("netprobe doh: failed to build DNS query for qname '" + _qname + "'");
-    }
     if (_method == "GET") {
         _get_url = _url + (_url.find('?') == std::string::npos ? "?" : "&") + "dns=" + base64url(_query_wire);
     }

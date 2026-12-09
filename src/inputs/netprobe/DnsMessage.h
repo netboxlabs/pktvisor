@@ -21,7 +21,7 @@ bool iequals(const std::string &a, const std::string &b);
 std::string dns_wire_qname(const std::string &qname);
 
 // A query for wire_qname and qtype_code in class IN, with RD set and transaction ID 0, in wire format.
-// Empty when pcpp cannot encode the name.
+// wire_qname is at most 250 characters, as the config checks: pcpp builds the question in a 256-byte buffer.
 std::string build_dns_query(const std::string &wire_qname, uint16_t qtype_code);
 
 // Whether the response's first question is wire_qname, in any case, with qtype_code and class IN.

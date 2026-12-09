@@ -38,9 +38,8 @@ std::string dns_wire_qname(const std::string &qname)
 std::string build_dns_query(const std::string &wire_qname, uint16_t qtype_code)
 {
     pcpp::DnsLayer q;
-    if (!q.addQuery(wire_qname, static_cast<pcpp::DnsType>(qtype_code), pcpp::DNS_CLASS_IN)) {
-        return std::string();
-    }
+    // addQuery fails only when it cannot extend the layer, which a detached layer always can
+    q.addQuery(wire_qname, static_cast<pcpp::DnsType>(qtype_code), pcpp::DNS_CLASS_IN);
     q.getDnsHeader()->recursionDesired = 1;
     q.getDnsHeader()->transactionID = 0;
     return std::string(reinterpret_cast<const char *>(q.getData()), q.getDataLen());

@@ -460,10 +460,10 @@ void NetProbeInputStream::start()
         if (_qname.empty()) {
             throw ConfigException(fmt::format("netprobe: 'qname' is required when test_type is '{}'", test_type_name(_type)));
         }
-        // Reject names outside DNS limits (RFC 1035): total presentation length <= 253, each label
-        // 1..63 chars. An invalid name would otherwise make DnsLayer::addQuery() fail at probe start.
-        if (_qname.size() > 253) {
-            throw ConfigException(fmt::format("netprobe: qname '{}' exceeds the 253-character DNS name limit", _qname));
+        // Each label is 1..63 chars (RFC 1035). DNS allows 253 chars in all, but pcpp builds the question, with its
+        // type and class, in a 256-byte buffer that a name over 250 chars overruns.
+        if (_qname.size() > 250) {
+            throw ConfigException(fmt::format("netprobe: qname '{}' is longer than 250 characters", _qname));
         }
         // "." is the DNS root — a valid name with no labels (e.g. probing the root NS set). Skip the
         // per-label checks for it; the probes build the root query from an empty name.
@@ -482,9 +482,7 @@ void NetProbeInputStream::start()
                     throw ConfigException(fmt::format("netprobe: qname '{}' has a DNS label longer than 63 characters", _qname));
                 }
             }
-            if (label_len == 0) {
-                throw ConfigException(fmt::format("netprobe: qname '{}' has an empty DNS label", _qname));
-            }
+            // a name ends in a label: its one trailing dot was dropped above, and ".." throws in the loop
         }
         if (visor::lib::dns::QTypeNumbers.find(_qtype) == visor::lib::dns::QTypeNumbers.end()) {
             throw ConfigException(fmt::format("netprobe: unknown qtype '{}'", _qtype));

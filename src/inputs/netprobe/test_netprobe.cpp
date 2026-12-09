@@ -590,6 +590,36 @@ TEST_CASE("NetProbe DoH config: qname exceeding DNS label limit rejected", "[net
     CHECK_THROWS_WITH(stream.start(), "netprobe: qname '" + long_label + ".example.com' has a DNS label longer than 63 characters");
 }
 
+namespace {
+// a name of `length` characters, of labels of up to 63
+std::string qname_of_length(size_t length)
+{
+    std::string name;
+    while (name.size() < length) {
+        if (!name.empty()) {
+            name += '.';
+        }
+        name.append(std::min<size_t>(63, length - name.size()), 'a');
+    }
+    return name;
+}
+}
+
+TEST_CASE("NetProbe DoH config: a qname over 250 characters is rejected", "[netprobe][config][doh]")
+{
+    // pcpp builds the question in a 256-byte buffer, which a longer name overruns
+    NetProbeInputStream stream{"net-probe-test-doh-longqname"};
+    stream.config_set("test_type", "doh");
+    auto name = qname_of_length(251);
+    stream.config_set("qname", name);
+    auto targets = std::make_shared<visor::Configurable>();
+    auto target = std::make_shared<visor::Configurable>();
+    target->config_set("target", "https://1.1.1.1/dns-query");
+    targets->config_set<std::shared_ptr<visor::Configurable>>("cf_doh", target);
+    stream.config_set<std::shared_ptr<visor::Configurable>>("targets", targets);
+    CHECK_THROWS_MATCHES(stream.start(), visor::ConfigException, Catch::Matchers::Message("netprobe: qname '" + name + "' is longer than 250 characters"));
+}
+
 TEST_CASE("NetProbe DoH config: a qname label that starts with '#', or a name of only dots, is rejected", "[netprobe][config][doh]")
 {
     using Catch::Matchers::Message;
@@ -2910,6 +2940,18 @@ TEST_CASE("dns config: qname is required and checked like doh's, and qtype is re
         d.stream->config_set("qname", long_label + ".example.com");
         CHECK_THROWS_MATCHES(d.stream->start(), visor::ConfigException, Message("netprobe: qname '" + long_label + ".example.com' has a DNS label longer than 63 characters"));
     }
+    SECTION("a name over 250 characters, and one of 250")
+    {
+        auto d = make_dns_stream("127.0.0.1");
+        auto name = qname_of_length(251);
+        d.stream->config_set("qname", name);
+        CHECK_THROWS_MATCHES(d.stream->start(), visor::ConfigException, Message("netprobe: qname '" + name + "' is longer than 250 characters"));
+
+        auto fits = make_dns_stream("127.0.0.1");
+        fits.stream->config_set("qname", qname_of_length(250));
+        CHECK_NOTHROW(fits.stream->start());
+        CHECK_NOTHROW(fits.stream->stop());
+    }
     SECTION("a label that starts with '#', and a name of only dots")
     {
         for (auto [qname, error] : std::vector<std::pair<std::string, std::string>>{
@@ -3104,6 +3146,24 @@ std::string with_flags(std::string reply, uint8_t set, uint8_t clear = 0)
     return reply;
 }
 
+// `reply` with the zone's SOA record added to its authority section, as an NXDOMAIN carries it
+std::string with_soa_authority(const std::string &reply)
+{
+    auto buf = std::make_unique<uint8_t[]>(reply.size());
+    std::memcpy(buf.get(), reply.data(), reply.size());
+    pcpp::DnsLayer r(buf.release(), reply.size(), nullptr, nullptr);
+    // ns.example.com and hostmaster.example.com, label by label, then the serial, refresh, retry, expire and minimum
+    std::string rdata;
+    for (std::string label : {"ns", "example", "com", "", "hostmaster", "example", "com", ""}) {
+        rdata += static_cast<char>(label.size());
+        rdata += label;
+    }
+    rdata.append(20, '\x01');
+    pcpp::GenericDnsResourceData soa(reinterpret_cast<const uint8_t *>(rdata.data()), rdata.size());
+    r.addAuthority("example.com", pcpp::DNS_TYPE_SOA, pcpp::DNS_CLASS_IN, 3600, &soa);
+    return std::string(reinterpret_cast<const char *>(r.getData()), r.getDataLen());
+}
+
 sockaddr_storage socket_address_of(const std::string &ip, unsigned int port)
 {
     sockaddr_storage addr{};
@@ -3138,8 +3198,9 @@ std::shared_ptr<uvw::udp_handle> dns_stub(const std::shared_ptr<uvw::loop> &loop
 }
 
 struct DnsProbeSetup {
-    // the stub's address, and the probe's target unless host_name is set
+    // the stub's address, and the probe's target unless host_name or target_ip is set
     std::string ip{"127.0.0.1"};
+    std::optional<std::string> target_ip;
     // none: nothing listens on the target's port
     std::optional<DnsResponder> respond;
     std::string host_name;
@@ -3278,7 +3339,7 @@ DnsProbeRun run_dns_probe(const DnsProbeSetup &setup)
             stop->start(uvw::timer_handle::time{setup.stop_in_callback ? 100u : 0u}, uvw::timer_handle::time{0});
         }
     };
-    probe = std::make_unique<DnsProbe>(0, "resolver", setup.host_name.empty() ? pcpp::IPAddress(setup.ip) : pcpp::IPAddress(), setup.host_name, port,
+    probe = std::make_unique<DnsProbe>(0, "resolver", setup.host_name.empty() ? pcpp::IPAddress(setup.target_ip.value_or(setup.ip)) : pcpp::IPAddress(), setup.host_name, port,
         setup.qname, setup.qtype,
         [&run, &outcome](uint8_t rcode, bool parse_ok, uint64_t rtt_us, const std::string &, timespec) {
             run.max_rtt_us = std::max(run.max_rtt_us, rtt_us);
@@ -3359,6 +3420,48 @@ TEST_CASE("dns probe: an NXDOMAIN answer is a result with rcode 3", "[netprobe][
     auto run = run_dns_probe(setup);
     CHECK(run.events == each_attempt({"Q", "R3"}));
     check_closed(run);
+}
+
+TEST_CASE("dns probe: an NXDOMAIN with the zone's SOA in its authority section is a result with rcode 3", "[netprobe][dns]")
+{
+    SECTION("the SOA parses")
+    {
+        DnsProbeSetup setup;
+        setup.respond = [](const std::string &q) { return std::vector<std::string>{with_soa_authority(dns_reply(q, 3, false))}; };
+        auto run = run_dns_probe(setup);
+        CHECK(run.events == each_attempt({"Q", "R3"}));
+        check_closed(run);
+    }
+    SECTION("more authority records declared than present do not parse")
+    {
+        DnsProbeSetup setup;
+        setup.respond = [](const std::string &q) {
+            auto reply = with_soa_authority(dns_reply(q, 3, false));
+            reply[9] = 2;
+            return std::vector<std::string>{reply};
+        };
+        auto run = run_dns_probe(setup);
+        CHECK(run.events == each_attempt({"Q", "P"}));
+        check_closed(run);
+    }
+}
+
+TEST_CASE("dns probe: start() refuses a probe with neither an address nor a host name, and a second start", "[netprobe][dns]")
+{
+    auto loop = uvw::loop::create();
+    auto ignore = [](uint8_t, bool, uint64_t, const std::string &, timespec) {};
+    DnsProbe nowhere(0, "resolver", pcpp::IPAddress(), std::string(), 53, "example.com", "A", ignore);
+    CHECK_FALSE(nowhere.start(loop));
+    DnsProbe nowhere_v6(0, "resolver", pcpp::IPAddress(std::string("::")), std::string(), 53, "example.com", "A", ignore);
+    CHECK_FALSE(nowhere_v6.start(loop));
+
+    DnsProbe probe(0, "resolver", pcpp::IPAddress(std::string("127.0.0.1")), std::string(), 53, "example.com", "A", ignore);
+    probe.set_configs(60000, 100, 1, 0, 0);
+    REQUIRE(probe.start(loop));
+    CHECK_FALSE(probe.start(loop));
+    probe.stop();
+    loop->run();
+    CHECK(loop->close() == 0);
 }
 
 TEST_CASE("dns probe: a reply with another transaction ID is ignored, and the right one after it is the result", "[netprobe][dns]")
@@ -3555,6 +3658,18 @@ TEST_CASE("dns probe: a probe stopped by the callback that took its last timeout
     auto run = run_dns_probe(setup);
     CHECK(run.events == std::vector<std::string>{"Q", "Ftimeout"});
     CHECK(run.queries == 1);
+    check_closed(run);
+}
+
+TEST_CASE("dns probe: an address the socket cannot connect to is a connect failure", "[netprobe][dns]")
+{
+    // a link-local address with no interface: connect() refuses it (EINVAL on Linux, EHOSTUNREACH on macOS), so
+    // nothing is sent
+    DnsProbeSetup setup;
+    setup.target_ip = "fe80::dead:beef";
+    auto run = run_dns_probe(setup);
+    REQUIRE(run.bound);
+    CHECK(run.events == each_attempt({"Fconnect"}));
     check_closed(run);
 }
 

@@ -32,7 +32,7 @@ class DnsProbe final : public NetProbe
     std::string _query_wire; // built in start(), with transaction ID 0
     std::string _wire_qname; // "" for the root ("."), else _qname
     uint16_t _qtype_code{0};
-    // for a transaction ID when reading the OS's entropy fails
+    // mixed into each transaction ID, so the IDs still vary if reading the OS's entropy fails
     std::mt19937 _rng;
     // the current attempt's transaction ID, and whether it waits for its reply
     uint16_t _xid{0};
@@ -47,6 +47,10 @@ class DnsProbe final : public NetProbe
     // ends the previous attempt, or returns false and puts the tick off while that attempt is younger than timeout_msec
     bool _drop_attempt();
     void _perform_dns_query();
+    // sends the query with a new transaction ID on the connected socket, and starts the attempt's clock
+    bool _send_query();
+    // reports the attempt's timeout, or puts the timer off while the attempt is younger than timeout_msec
+    void _on_timeout();
     // stops the timeout timer and closes the attempt's socket
     void _close_attempt();
     void _on_datagram(const char *data, size_t len);
