@@ -47,6 +47,9 @@ struct OtelConfig {
 
 class OpenTelemetry
 {
+    // why the last TLS handshake refused the collector's certificate, X509_V_OK if it did not; the client's verify
+    // callback writes it, so it outlives the client
+    std::atomic<long> _verify_error{X509_V_OK};
     std::unique_ptr<httplib::ClientImpl> _client;
     collector::metrics::v1::ExportMetricsServiceRequest _request;
     metrics::v1::ResourceMetrics *_resource;
@@ -65,8 +68,9 @@ class OpenTelemetry
     bool _failing{false};
 
     // With TLS, the client verifies the collector's certificate, and that it names config.endpoint, against
-    // config.tls_ca or the system's trusted CAs. It throws on a file it cannot use, so a bad setup stops at start.
-    static std::unique_ptr<httplib::ClientImpl> make_client(const OtelConfig &config)
+    // config.tls_ca or the system's trusted CAs, and writes why it refused one to verify_error. It throws on a file it
+    // cannot use, so a bad setup stops at start.
+    static std::unique_ptr<httplib::ClientImpl> make_client(const OtelConfig &config, std::atomic<long> &verify_error)
     {
         auto port = static_cast<int>(config.port_number);
         if (!config.tls) {
@@ -90,7 +94,32 @@ class OpenTelemetry
             }
             client->enable_system_ca(false);
         }
+        // httplib verifies the collector once the handshake is done, by which time the client has sent it its
+        // certificate. Verifying during the handshake ends it first. httplib still verifies afterwards too.
+        auto ctx = static_cast<SSL_CTX *>(client->tls_context());
+        auto param = SSL_CTX_get0_param(ctx);
+        if (X509_VERIFY_PARAM_set1_ip_asc(param, config.endpoint.c_str()) != 1) {
+            ERR_clear_error();
+            X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+            if (X509_VERIFY_PARAM_set1_host(param, config.endpoint.c_str(), 0) != 1) {
+                ERR_clear_error();
+                throw std::runtime_error(fmt::format("OpenTelemetry TLS cannot verify a certificate for {}", config.endpoint));
+            }
+        }
+        SSL_CTX_set_app_data(ctx, &verify_error);
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, record_verify_error);
         return client;
+    }
+
+    // OpenSSL ends the handshake on the first error, so this keeps the error that refused the certificate
+    static int record_verify_error(int ok, X509_STORE_CTX *store)
+    {
+        if (!ok) {
+            auto ssl = static_cast<SSL *>(X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx()));
+            auto verify_error = static_cast<std::atomic<long> *>(SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl)));
+            *verify_error = X509_STORE_CTX_get_error(store);
+        }
+        return ok;
     }
 
     // Logs the first push that fails, and the first that succeeds after it, so a collector that is down or refuses the
@@ -102,10 +131,19 @@ class OpenTelemetry
             return;
         }
         std::string failure;
-        if (!result) {
+        auto verify_error = _verify_error.exchange(X509_V_OK);
+        if (!result && verify_error != X509_V_OK) {
+            // httplib reports a handshake that refused the certificate as a failed connection
+            failure = fmt::format("{}: {}", httplib::to_string(httplib::Error::SSLServerVerification), X509_verify_cert_error_string(verify_error));
+        } else if (!result) {
             failure = httplib::to_string(result.error());
             if (result.error() == httplib::Error::SSLServerVerification) {
                 failure += fmt::format(": {}", X509_verify_cert_error_string(static_cast<long>(result.ssl_backend_error())));
+            } else if (result.error() == httplib::Error::SSLConnection) {
+                if (auto reason = ERR_reason_error_string(static_cast<unsigned long>(result.ssl_backend_error()))) {
+                    failure += fmt::format(": {}", reason);
+                }
+                failure += " (does the collector serve TLS on this port?)";
             }
         } else if (result->status < 200 || result->status > 299) {
             failure = fmt::format("status {}", result->status);
@@ -116,6 +154,8 @@ class OpenTelemetry
             _logger->info("OpenTelemetry push to {} succeeded again", _target);
         }
         _failing = !failure.empty();
+        // a failed push leaves OpenSSL errors on this thread's queue, which later reads of it would take for their own
+        ERR_clear_error();
     }
 
     static bool has_certificate(X509_STORE *store)
@@ -128,7 +168,7 @@ class OpenTelemetry
 
 public:
     OpenTelemetry(const OtelConfig &config, std::shared_ptr<spdlog::logger> logger = nullptr)
-        : _client(make_client(config))
+        : _client(make_client(config, _verify_error))
         , _logger(std::move(logger))
         , _target(fmt::format("{}:{}", config.endpoint, config.port_number))
     {

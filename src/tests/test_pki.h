@@ -79,8 +79,8 @@ class TestPki
         check(ext && X509_add_ext(cert, ext.get(), -1) == 1, "cannot add an extension");
     }
 
-    // a certificate for key, named common_name, that issuer signs with issuer_key; a null issuer signs it itself
-    Cert make_cert(EVP_PKEY *key, const std::string &common_name, X509 *issuer, EVP_PKEY *issuer_key)
+    // an unsigned certificate for key, named common_name, issued by issuer; a null issuer issues it itself
+    Cert make_cert(EVP_PKEY *key, const std::string &common_name, X509 *issuer)
     {
         Cert cert(X509_new());
         check(cert != nullptr, "cannot make a certificate");
@@ -119,7 +119,7 @@ public:
         _dir = std::filesystem::temp_directory_path() / ("visor-test-pki-" + std::to_string(random()) + std::to_string(random()));
         std::filesystem::create_directories(_dir);
         _ca_key = make_key();
-        _ca_cert = make_cert(_ca_key.get(), "visor test CA", nullptr, nullptr);
+        _ca_cert = make_cert(_ca_key.get(), "visor test CA", nullptr);
         add_extension(_ca_cert.get(), _ca_cert.get(), NID_basic_constraints, "critical,CA:TRUE");
         add_extension(_ca_cert.get(), _ca_cert.get(), NID_key_usage, "critical,keyCertSign,cRLSign");
         add_extension(_ca_cert.get(), _ca_cert.get(), NID_subject_key_identifier, "hash");
@@ -186,7 +186,7 @@ public:
     Identity issue(const std::string &name, const std::string &subject_alt_name)
     {
         auto key = make_key();
-        auto cert = make_cert(key.get(), name, _ca_cert.get(), _ca_key.get());
+        auto cert = make_cert(key.get(), name, _ca_cert.get());
         add_extension(cert.get(), _ca_cert.get(), NID_basic_constraints, "CA:FALSE");
         add_extension(cert.get(), _ca_cert.get(), NID_ext_key_usage, "serverAuth,clientAuth");
         add_extension(cert.get(), _ca_cert.get(), NID_subject_alt_name, subject_alt_name);

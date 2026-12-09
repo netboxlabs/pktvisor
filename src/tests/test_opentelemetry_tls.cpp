@@ -5,10 +5,12 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <csignal>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include <catch2/catch_test_macros.hpp>
@@ -111,6 +113,22 @@ void close_socket(socket_t &sock)
     }
 }
 
+// whether a connection is waiting on the listener within timeout
+bool connection_within(socket_t listener, std::chrono::milliseconds timeout)
+{
+    auto ms = timeout.count();
+    return httplib::detail::select_read(listener, ms / 1000, (ms % 1000) * 1000) > 0;
+}
+
+// the next connection on the listener, or INVALID_SOCKET if none comes within timeout
+socket_t accept_within(socket_t listener, std::chrono::milliseconds timeout)
+{
+    return connection_within(listener, timeout) ? ::accept(listener, nullptr, nullptr) : INVALID_SOCKET;
+}
+
+// how long a collector waits for the exporter to connect: a test whose exporter never does fails, and does not hang
+constexpr std::chrono::milliseconds CONNECT_WAIT{10000};
+
 // A collector whose kernel takes the connection but which never accepts it, so it never answers a TLS handshake.
 class UnansweredListener
 {
@@ -132,6 +150,12 @@ public:
     void close()
     {
         close_socket(_sock);
+    }
+
+    // whether the exporter connected within timeout: the kernel queues the connection
+    bool connected_within(std::chrono::milliseconds timeout)
+    {
+        return connection_within(_sock, timeout);
     }
 
     int port() const
@@ -185,8 +209,9 @@ public:
         REQUIRE(SSL_CTX_use_PrivateKey_file(_ctx.get(), identity.key.c_str(), SSL_FILETYPE_PEM) == 1);
         _listener = listen_on_loopback(_port);
         _thread = std::thread([this, released = _release.get_future()] {
-            auto conn = ::accept(_listener, nullptr, nullptr);
+            auto conn = accept_within(_listener, CONNECT_WAIT);
             if (conn == INVALID_SOCKET) {
+                _closing.set_value(false);
                 return;
             }
             auto ssl = SSL_new(_ctx.get());
@@ -228,7 +253,8 @@ public:
     // whether the exporter took the answer and began to close the connection
     bool wait_for_close()
     {
-        return _closing.get_future().get();
+        auto closing = _closing.get_future();
+        return closing.wait_for(CONNECT_WAIT + std::chrono::seconds(5)) == std::future_status::ready && closing.get();
     }
 
     // closes the connection, which ends a TLS close still waiting on it
@@ -238,6 +264,128 @@ public:
             _released = true;
             _release.set_value();
         }
+    }
+};
+
+// A collector that asks the exporter for a client certificate, takes any, and records whether the first handshake
+// brought one. It answers the handshake of every connection, so the pushes after the first end at once.
+class CertificateWitness
+{
+public:
+    enum class Seen {
+        NoConnection,
+        NoCertificate,
+        Certificate
+    };
+
+private:
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> _ctx{SSL_CTX_new(TLS_server_method()), SSL_CTX_free};
+    socket_t _listener{INVALID_SOCKET};
+    int _port{0};
+    std::atomic<bool> _stop{false};
+    std::promise<Seen> _first;
+    std::thread _thread;
+
+public:
+    explicit CertificateWitness(const TestPki::Identity &identity)
+    {
+        REQUIRE(SSL_CTX_use_certificate_chain_file(_ctx.get(), identity.cert.c_str()) == 1);
+        REQUIRE(SSL_CTX_use_PrivateKey_file(_ctx.get(), identity.key.c_str(), SSL_FILETYPE_PEM) == 1);
+        SSL_CTX_set_verify(_ctx.get(), SSL_VERIFY_PEER, [](int, X509_STORE_CTX *) { return 1; });
+        _listener = listen_on_loopback(_port);
+        _thread = std::thread([this] {
+            auto first = true;
+            auto deadline = std::chrono::steady_clock::now() + CONNECT_WAIT;
+            while (!_stop) {
+                auto conn = accept_within(_listener, std::chrono::milliseconds(100));
+                if (conn == INVALID_SOCKET) {
+                    if (first && std::chrono::steady_clock::now() > deadline) {
+                        _first.set_value(Seen::NoConnection);
+                        first = false;
+                    }
+                    continue;
+                }
+                auto ssl = SSL_new(_ctx.get());
+                SSL_set_fd(ssl, static_cast<int>(conn));
+                SSL_accept(ssl);
+                auto cert = SSL_get1_peer_certificate(ssl);
+                if (first) {
+                    _first.set_value(cert ? Seen::Certificate : Seen::NoCertificate);
+                    first = false;
+                }
+                X509_free(cert);
+                SSL_free(ssl);
+                close_socket(conn);
+            }
+            if (first) {
+                _first.set_value(Seen::NoConnection);
+            }
+        });
+    }
+
+    ~CertificateWitness()
+    {
+        _stop = true;
+        _thread.join();
+        close_socket(_listener);
+    }
+
+    OtelConfig config(const std::string &ca) const
+    {
+        OtelConfig config;
+        config.endpoint = "127.0.0.1";
+        config.port_number = static_cast<uint32_t>(_port);
+        config.interval_sec = 1;
+        config.tls = true;
+        config.tls_ca = ca;
+        return config;
+    }
+
+    // what the first handshake brought; the collector waits for it up to CONNECT_WAIT
+    Seen first_handshake()
+    {
+        return _first.get_future().get();
+    }
+};
+
+// A collector that does not speak TLS: it answers each connection with a plain HTTP error and closes it.
+class PlainCollector
+{
+    socket_t _listener{INVALID_SOCKET};
+    int _port{0};
+    std::atomic<bool> _stop{false};
+    std::thread _thread;
+
+public:
+    PlainCollector()
+    {
+        _listener = listen_on_loopback(_port);
+        _thread = std::thread([this] {
+            while (!_stop) {
+                auto conn = accept_within(_listener, std::chrono::milliseconds(100));
+                if (conn == INVALID_SOCKET) {
+                    continue;
+                }
+                // the exporter's first handshake message
+                char buf[4096];
+                ::recv(conn, buf, sizeof(buf), 0);
+                const std::string answer = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                ::send(conn, answer.data(), answer.size(), 0);
+                close_socket(conn);
+            }
+        });
+    }
+
+    ~PlainCollector()
+    {
+        _stop = true;
+        _thread.join();
+        close_socket(_listener);
+    }
+
+    int port() const
+    {
+        return _port;
     }
 };
 
@@ -318,8 +466,57 @@ TEST_CASE("An OpenTelemetry exporter set up for TLS pushes nothing to a collecto
         TlsCollector collector(pki.issue("collector", "IP:127.0.0.2"));
         auto otel = std::make_unique<OpenTelemetry>(collector.config(pki.ca()), logger);
         otel->OnInterval(add_metric);
-        CHECK(refused(collector, *sink, "SSL server hostname verification failed"));
+        CHECK(refused(collector, *sink, "SSL server verification failed: IP address mismatch"));
     }
+}
+
+// The exporter verifies the collector during the handshake, so it ends the handshake before it sends its certificate
+// to a collector it cannot verify.
+TEST_CASE("An OpenTelemetry exporter set up for TLS sends its client certificate only to a collector it verified", "[opentelemetry][tls]")
+{
+    using Seen = CertificateWitness::Seen;
+    TestPki pki;
+    auto exporter = pki.issue("exporter", "DNS:exporter.test");
+    auto first_handshake = [&](CertificateWitness &collector) {
+        auto config = collector.config(pki.ca());
+        config.tls_cert = exporter.cert;
+        config.tls_key = exporter.key;
+        auto otel = std::make_unique<OpenTelemetry>(config);
+        otel->OnInterval(add_metric);
+        return collector.first_handshake();
+    };
+    SECTION("one it verifies gets it")
+    {
+        CertificateWitness collector(pki.issue("collector", "IP:127.0.0.1"));
+        CHECK(first_handshake(collector) == Seen::Certificate);
+    }
+    SECTION("one signed by a CA it does not trust does not")
+    {
+        TestPki other;
+        CertificateWitness collector(other.issue("collector", "IP:127.0.0.1"));
+        CHECK(first_handshake(collector) == Seen::NoCertificate);
+    }
+    SECTION("one whose certificate names another host does not")
+    {
+        CertificateWitness collector(pki.issue("collector", "IP:127.0.0.2"));
+        CHECK(first_handshake(collector) == Seen::NoCertificate);
+    }
+}
+
+TEST_CASE("An OpenTelemetry exporter set up for TLS says why a collector that does not speak TLS fails", "[opentelemetry][tls]")
+{
+    PlainCollector collector;
+    auto [logger, sink] = CaptureSink::logger();
+    OtelConfig config;
+    config.endpoint = "127.0.0.1";
+    config.port_number = static_cast<uint32_t>(collector.port());
+    config.interval_sec = 1;
+    config.tls = true;
+    auto otel = std::make_unique<OpenTelemetry>(config, logger);
+    otel->OnInterval(add_metric);
+    // OpenSSL's reason for the failed handshake, then the hint
+    CHECK(sink->wait_for("failed: SSL connection failed: ", FIRST_PUSH));
+    CHECK(sink->count("(does the collector serve TLS on this port?)") == 1);
 }
 
 // The destructor cannot stop a push that is still connecting, and with TLS the handshake is part of connecting.
@@ -334,17 +531,10 @@ TEST_CASE("An OpenTelemetry exporter destroyed during a TLS handshake the collec
     config.tls = true;
     config.tls_ca = pki.ca();
     auto otel = std::make_unique<OpenTelemetry>(config);
-    std::promise<void> collected;
-    std::atomic<bool> first{true};
-    otel->OnInterval([&first, &collected](metrics::v1::ResourceMetrics &resource) {
-        if (first.exchange(false)) {
-            collected.set_value();
-        }
-        return add_metric(resource);
-    });
-    collected.get_future().wait();
-    // time for the push to connect and send its first handshake message
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    otel->OnInterval(add_metric);
+    REQUIRE(listener.connected_within(FIRST_PUSH));
+    // time for the push to send its first handshake message and wait for the answer
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
     auto destroyed = std::make_shared<std::atomic<bool>>(false);
     std::thread destroyer([&otel, destroyed] {
         otel.reset();
@@ -436,3 +626,55 @@ TEST_CASE("An OpenTelemetry exporter set up for TLS refuses files it cannot use"
         CHECK_THROWS_WITH(OpenTelemetry(config), ContainsSubstring("both"));
     }
 }
+
+#ifdef __linux__
+namespace {
+
+// On Linux, the system's CAs are OpenSSL's default ones, which SSL_CERT_FILE names. On macOS httplib reads the
+// Keychain, and on Windows the system store, so a test cannot choose them there.
+class SystemCa
+{
+    std::optional<std::string> _previous;
+
+public:
+    explicit SystemCa(const std::string &ca)
+    {
+        if (auto previous = std::getenv("SSL_CERT_FILE")) {
+            _previous = previous;
+        }
+        setenv("SSL_CERT_FILE", ca.c_str(), 1);
+    }
+
+    ~SystemCa()
+    {
+        if (_previous) {
+            setenv("SSL_CERT_FILE", _previous->c_str(), 1);
+        } else {
+            unsetenv("SSL_CERT_FILE");
+        }
+    }
+};
+
+}
+
+TEST_CASE("An OpenTelemetry exporter set up for TLS trusts the system's CAs only when it is given none", "[opentelemetry][tls]")
+{
+    TestPki pki;
+    SystemCa system(pki.ca());
+    TlsCollector collector(pki.issue("collector", "IP:127.0.0.1"));
+    SECTION("with no CA given, it trusts the system's")
+    {
+        auto otel = std::make_unique<OpenTelemetry>(collector.config(""));
+        otel->OnInterval(add_metric);
+        CHECK(collector.pushed_within(FIRST_PUSH));
+    }
+    SECTION("given a CA, it trusts that one, and not the system's")
+    {
+        TestPki other;
+        auto [logger, sink] = CaptureSink::logger();
+        auto otel = std::make_unique<OpenTelemetry>(collector.config(other.ca()), logger);
+        otel->OnInterval(add_metric);
+        CHECK(refused(collector, *sink, "SSL server verification failed: unable to get local issuer certificate"));
+    }
+}
+#endif
