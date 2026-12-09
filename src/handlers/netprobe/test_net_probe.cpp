@@ -1976,3 +1976,171 @@ TEST_CASE("Per-target attributes reach the bucket a period shift opens", "[netpr
 
     check_target_series(*fx.manager()->bucket(0));
 }
+
+namespace {
+
+// Whether the scope has a metric of that name, of any type.
+bool otel_has(const opentelemetry::proto::metrics::v1::ScopeMetrics &scope, const std::string &name)
+{
+    for (const auto &m : scope.metrics()) {
+        if (m.name() == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The estimate top_rcodes holds for `rcode`, or -1 when it holds none.
+int64_t top_rcode(const json &target, const std::string &rcode)
+{
+    for (const auto &entry : target["top_rcodes"]) {
+        if (entry["name"] == rcode) {
+            return entry["estimate"].get<int64_t>();
+        }
+    }
+    return -1;
+}
+
+// The series only HTTP and DoH targets write.
+const std::vector<std::string> http_only_series{"top_status_codes", "tls_cert_expiry_epoch_sec", "response_dns_us", "response_connect_us", "response_tls_us", "response_ttfb_us", "response_size_bytes"};
+
+}
+
+TEST_CASE("dns: results and failures count attempts, successes, rcodes and each failure", "[netprobe][dns][unit]")
+{
+    UnitFixture fx;
+    timespec stamp{9200, 0};
+    fx.manager()->process_netprobe_dns_result(0, true, 1500, "resolver", stamp);
+    fx.manager()->process_netprobe_dns_result(3, true, 1600, "resolver", stamp);
+    fx.manager()->process_netprobe_dns_result(2, true, 1700, "resolver", stamp);
+    fx.manager()->process_netprobe_dns_result(0, false, 1800, "resolver", stamp);
+    fx.manager()->process_netprobe_dns_failure(ErrorType::Timeout, "resolver");
+    fx.manager()->process_netprobe_dns_failure(ErrorType::ConnectFailure, "resolver");
+    fx.manager()->process_netprobe_dns_failure(ErrorType::InvalidIp, "resolver");
+    fx.manager()->process_netprobe_dns_failure(ErrorType::SocketError, "resolver");
+    fx.manager()->process_netprobe_dns_failure(ErrorType::DnsLookupFailure, "resolver");
+
+    auto j = json_of(fx.manager()->bucket(0));
+    auto &t = j["targets"]["resolver"];
+    CHECK(t["attempts"] == 9);
+    // only NOERROR that parsed is a success
+    CHECK(t["successes"] == 1);
+    CHECK(t["dns_response_failures"] == 3);
+    CHECK(t["packets_timeout"] == 1);
+    CHECK(t["connect_failures"] == 3);
+    CHECK(t["dns_lookup_failures"] == 1);
+    CHECK(top_rcode(t, "NOERROR") == 1);
+    CHECK(top_rcode(t, "NXDOMAIN") == 1);
+    CHECK(top_rcode(t, "SRVFAIL") == 1);
+    CHECK(top_rcode(t, "PARSE_ERROR") == 1);
+    CHECK(t["top_rcodes"].size() == 4);
+    // every answer's round trip, under the default histograms group
+    CHECK(t["response_min_us"] == 1500);
+    CHECK(t["response_max_us"] == 1800);
+}
+
+TEST_CASE("dns: the input's signals reach the dns paths, and a failure counts an attempt", "[netprobe][dns][unit]")
+{
+    UnitFixture fx;
+    auto *proxy = static_cast<NetProbeInputEventProxy *>(fx.proxy);
+    proxy->probe_dns_result_cb(0, true, 900, "resolver", timespec{9300, 0});
+    proxy->probe_fail_cb(ErrorType::Timeout, TestType::DNS, "resolver");
+    proxy->probe_fail_cb(ErrorType::ConnectFailure, TestType::DNS, "resolver");
+
+    auto j = json_of(fx.manager()->bucket(0));
+    auto &t = j["targets"]["resolver"];
+    CHECK(t["attempts"] == 3);
+    CHECK(t["successes"] == 1);
+    CHECK(t["packets_timeout"] == 1);
+    CHECK(t["connect_failures"] == 1);
+    CHECK(t["dns_response_failures"] == 0);
+    CHECK(top_rcode(t, "NOERROR") == 1);
+}
+
+TEST_CASE("dns: a target writes its rcode series and no HTTP-only series", "[netprobe][dns][unit]")
+{
+    GroupsFixture fx({"all"});
+    fx.manager()->process_netprobe_dns_result(0, true, 1000, "resolver", now());
+    fx.manager()->process_netprobe_dns_result(3, true, 1200, "resolver", now());
+    fx.manager()->process_netprobe_dns_failure(ErrorType::Timeout, "resolver");
+    auto *bucket = fx.manager()->bucket(0);
+
+    auto s = prometheus_of(bucket);
+    CHECK(s.find("netprobe_attempts{") != std::string::npos);
+    CHECK(s.find("netprobe_dns_response_failures{") != std::string::npos);
+    CHECK(s.find("rcode=\"NOERROR\"") != std::string::npos);
+    CHECK(s.find("rcode=\"NXDOMAIN\"") != std::string::npos);
+    CHECK(s.find("netprobe_response_quantiles_us") != std::string::npos);
+    CHECK(s.find("netprobe_response_histogram_us") != std::string::npos);
+    for (const auto &name : http_only_series) {
+        INFO(name);
+        CHECK(s.find("netprobe_" + name) == std::string::npos);
+    }
+
+    auto scope = opentelemetry_of(bucket);
+    CHECK(visor::test::otel_gauge_sum(scope, "netprobe_attempts") == 3);
+    CHECK(visor::test::otel_gauge_sum(scope, "netprobe_dns_response_failures") == 1);
+    CHECK(visor::test::otel_gauge_sum(scope, "netprobe_top_rcodes") == 2);
+    for (const auto &name : http_only_series) {
+        INFO(name);
+        CHECK_FALSE(otel_has(scope, "netprobe_" + name));
+    }
+
+    auto j = json_of(bucket);
+    auto &t = j["targets"]["resolver"];
+    CHECK(top_rcode(t, "NXDOMAIN") == 1);
+    CHECK(t.contains("response_quantiles_us"));
+    for (const auto &name : http_only_series) {
+        INFO(name);
+        // the JSON writes an empty top_status_codes for every target that is not HTTP
+        CHECK((!t.contains(name) || (name == "top_status_codes" && t[name].empty())));
+    }
+}
+
+TEST_CASE("dns: availability writes dns_response_failures and timeouts only while above 0, and no top_rcodes", "[netprobe][dns][availability][unit]")
+{
+    AvailabilityFixture fx_ok;
+    fx_ok.manager()->process_netprobe_dns_result(0, true, 1000, "resolver", now());
+    auto ok = prometheus_of(fx_ok.manager()->bucket(0));
+    CHECK(ok.find("netprobe_attempts{") != std::string::npos);
+    CHECK(ok.find("netprobe_successes{") != std::string::npos);
+    for (const auto &name : failure_counters) {
+        INFO(name);
+        CHECK(ok.find("netprobe_" + name) == std::string::npos);
+    }
+    CHECK(ok.find("netprobe_top_rcodes") == std::string::npos);
+
+    AvailabilityFixture fx_bad;
+    fx_bad.manager()->process_netprobe_dns_result(2, true, 1000, "resolver", now());
+    fx_bad.manager()->process_netprobe_dns_failure(ErrorType::Timeout, "resolver");
+    auto bad = json_of(fx_bad.manager()->bucket(0));
+    CHECK(bad["targets"]["resolver"]["attempts"] == 2);
+    CHECK(bad["targets"]["resolver"]["successes"] == 0);
+    CHECK(bad["targets"]["resolver"]["dns_response_failures"] == 1);
+    CHECK(bad["targets"]["resolver"]["packets_timeout"] == 1);
+    CHECK(!bad["targets"]["resolver"].contains("connect_failures"));
+    CHECK(!bad["targets"]["resolver"].contains("top_rcodes"));
+}
+
+TEST_CASE("dns: counts and rcodes survive a merge", "[netprobe][dns][unit]")
+{
+    UnitFixture fx_a(2);
+    UnitFixture fx_b(2);
+    fx_a.manager()->process_netprobe_dns_result(0, true, 1000, "resolver", now());
+    fx_b.manager()->process_netprobe_dns_result(3, true, 1000, "resolver", now());
+    fx_b.manager()->process_netprobe_dns_failure(ErrorType::ConnectFailure, "resolver");
+
+    UnitFixture fx_merged(2);
+    auto *merged = const_cast<NetProbeMetricsBucket *>(fx_merged.manager()->bucket(0));
+    merged->specialized_merge(*fx_a.manager()->bucket(0), visor::Metric::Aggregate::DEFAULT);
+    merged->specialized_merge(*fx_b.manager()->bucket(0), visor::Metric::Aggregate::DEFAULT);
+
+    auto j = json_of(merged);
+    auto &t = j["targets"]["resolver"];
+    CHECK(t["attempts"] == 3);
+    CHECK(t["successes"] == 1);
+    CHECK(t["dns_response_failures"] == 1);
+    CHECK(t["connect_failures"] == 1);
+    CHECK(top_rcode(t, "NOERROR") == 1);
+    CHECK(top_rcode(t, "NXDOMAIN") == 1);
+}

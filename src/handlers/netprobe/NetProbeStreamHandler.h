@@ -69,8 +69,8 @@ struct Target {
     Quantile<uint64_t> q_tls_us;
     Quantile<uint64_t> q_ttfb_us;
     Quantile<uint64_t> q_response_size;
-    // Whether the bucket counted a DoH attempt for the target: dns_response_failures and top_rcodes are
-    // written for DoH targets only. Set whatever the metric groups, and kept by a merge.
+    // Whether the bucket counted a DoH or DNS attempt for the target: dns_response_failures and top_rcodes are
+    // written for those targets only. Set whatever the metric groups, and kept by a merge.
     bool doh{false};
 
     Target()
@@ -86,7 +86,7 @@ struct Target {
         , http_status_failures(NET_PROBE_SCHEMA, {"http_status_failures"}, "Total HTTP/DoH responses whose HTTP status failed the configured status checks (default: any status outside 2xx/3xx)")
         , content_failures(NET_PROBE_SCHEMA, {"content_failures"}, "Total HTTP responses whose status passed but a response assertion (body/json/size/header/version) failed")
         , top_status_codes(NET_PROBE_SCHEMA, "status_code", {"top_status_codes"}, "Top HTTP status codes")
-        , dns_response_failures(NET_PROBE_SCHEMA, {"dns_response_failures"}, "Total DoH responses with a success HTTP status (2xx/3xx) but a non-NOERROR or unparseable DNS response")
+        , dns_response_failures(NET_PROBE_SCHEMA, {"dns_response_failures"}, "Total DNS responses, over UDP or DoH with a success HTTP status (2xx/3xx), with a non-NOERROR rcode or that did not parse")
         , top_rcodes(NET_PROBE_SCHEMA, "rcode", {"top_rcodes"}, "Top DNS response codes observed")
         , tls_cert_expiry(NET_PROBE_SCHEMA, {"tls_cert_expiry_epoch_sec"}, "Unix timestamp (seconds) of the earliest notAfter in the target's presented TLS certificate chain")
         , q_dns_us(NET_PROBE_SCHEMA, {"response_dns_us"}, "DNS resolution time quantiles in microseconds")
@@ -169,11 +169,12 @@ public:
 
     void process_filtered();
     void process_failure(ErrorType error, const std::string &target);
-    // Count an attempt; `doh` marks the target as a DoH test.
+    // Count an attempt; `doh` marks the target as a DoH or DNS test.
     void process_attempts(bool deep, const std::string &target, bool doh = false);
     void new_transaction(bool deep, NetProbeTransaction xact);
     void process_netprobe_http(bool deep, const visor::http::HttpSample &sample, const std::string &target);
     void process_netprobe_doh(bool deep, uint16_t http_status, uint8_t rcode, bool parse_ok, uint64_t cert_expiry_epoch, const visor::http::HttpTimings &timings, const std::string &target);
+    void process_netprobe_dns(bool deep, uint8_t rcode, bool parse_ok, uint64_t rtt_us, const std::string &target);
 };
 
 class NetProbeMetricsManager final : public visor::AbstractMetricsManager<NetProbeMetricsBucket>
@@ -233,6 +234,8 @@ public:
     void process_netprobe_http_failure(ErrorType error, const std::string &target);
     void process_netprobe_doh_result(uint16_t http_status, uint8_t rcode, bool parse_ok, uint64_t cert_expiry_epoch, const visor::http::HttpTimings &timings, const std::string &target, timespec stamp);
     void process_netprobe_doh_failure(ErrorType error, const std::string &target);
+    void process_netprobe_dns_result(uint8_t rcode, bool parse_ok, uint64_t rtt_us, const std::string &target, timespec stamp);
+    void process_netprobe_dns_failure(ErrorType error, const std::string &target);
 };
 
 class NetProbeStreamHandler final : public visor::StreamMetricsHandler<NetProbeMetricsManager>
@@ -246,6 +249,7 @@ class NetProbeStreamHandler final : public visor::StreamMetricsHandler<NetProbeM
     sigslot::connection _heartbeat_connection;
     sigslot::connection _probe_http_result_connection;
     sigslot::connection _probe_doh_result_connection;
+    sigslot::connection _probe_dns_result_connection;
 
     static const inline StreamMetricsHandler::ConfigsDefType _config_defs = {
         "recorded_stream",
@@ -264,6 +268,7 @@ class NetProbeStreamHandler final : public visor::StreamMetricsHandler<NetProbeM
     void probe_signal_fail(ErrorType, TestType, const std::string &);
     void probe_signal_http_result(visor::http::HttpSample, const std::string &, timespec);
     void probe_signal_doh_result(uint16_t, uint8_t, bool, uint64_t, visor::http::HttpTimings, const std::string &, timespec);
+    void probe_signal_dns_result(uint8_t, bool, uint64_t, const std::string &, timespec);
     void heartbeat(timespec);
 
     bool _filtering(pcpp::Packet *payload);

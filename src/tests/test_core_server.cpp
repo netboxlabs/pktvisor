@@ -755,7 +755,7 @@ TEST_CASE("A policy POST its input or handler refuses as it starts answers 422, 
 
     // each is read only as the policy starts: its handlers, then its input
     const std::vector<std::pair<std::string, std::string>> refused{
-        {core_policy(ON_PROBES + std::string("        config:\n          test_type: nope\n"), PROBE_HANDLER), "nope is an invalid/unsupported test type. The valid test types are: doh, http, ping, tcp, udp"},
+        {core_policy(ON_PROBES + std::string("        config:\n          test_type: nope\n"), PROBE_HANDLER), "nope is an invalid/unsupported test type. The valid test types are: dns, doh, http, ping, tcp"},
         {core_policy(ON_PROBES + std::string("        config:\n          nope: 1\n"), PROBE_HANDLER), "nope is an invalid/unsupported config or filter"},
         {core_policy(ON_FLOWS + std::string("        config:\n          flow_type: nope\n"), FLOW_HANDLER), "invalid flow_type \"nope\""},
         {core_policy(ON_FLOWS, flow_handler("            config:\n              sample_rate_scaling: abc\n")), "wrong type for key: sample_rate_scaling"},
