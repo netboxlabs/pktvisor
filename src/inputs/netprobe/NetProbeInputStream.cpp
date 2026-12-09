@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "NetProbeInputStream.h"
+#include "DnsProbe.h"
 #include "DohProbe.h"
 #include "HttpClient.h"
 #include "HttpProbe.h"
@@ -43,8 +44,8 @@ std::string test_type_name(TestType t)
         return "ping";
     case TestType::HTTP:
         return "http";
-    case TestType::UDP:
-        return "udp";
+    case TestType::DNS:
+        return "dns";
     case TestType::TCP:
         return "tcp";
     case TestType::DOH:
@@ -137,7 +138,7 @@ void NetProbeInputStream::start()
         _timeout_msec = config_get<uint64_t>("timeout_msec");
     }
 
-    // ping and tcp count a reply as a timeout once timeout_msec has passed, so with 0 every request would be one.
+    // ping, tcp and dns count a reply as a timeout once timeout_msec has passed, so with 0 every request would be one.
     // http and doh hand the timeout to libcurl, where 0 means none: a request to a server that accepts the connection
     // and never answers would stay open and never be reported, and the next interval would open another
     if (!_timeout_msec) {
@@ -175,20 +176,20 @@ void NetProbeInputStream::start()
     }
 
     if (config_exists("qname")) {
-        _doh_qname = config_get<std::string>("qname");
+        _qname = config_get<std::string>("qname");
         // Normalize a trailing dot (FQDN form, e.g. "example.com."): pcpp encodes/decodes names
         // without it, so keeping it would both corrupt the query wire and break the response
-        // question-echo comparison in DohProbe. Guard size>1 so the root "." isn't emptied.
-        if (_doh_qname.size() > 1 && _doh_qname.back() == '.') {
-            _doh_qname.pop_back();
+        // question-echo comparison in the doh and dns probes. Guard size>1 so the root "." isn't emptied.
+        if (_qname.size() > 1 && _qname.back() == '.') {
+            _qname.pop_back();
         }
     }
     if (config_exists("qtype")) {
-        _doh_qtype = config_get<std::string>("qtype");
+        _qtype = config_get<std::string>("qtype");
         // Normalize to uppercase before validation/lookup: QTypeNumbers is keyed by uppercase
         // names (e.g. "AAAA"), and the DNS handler uppercases qtype inputs too — so "aaaa"
         // should be accepted, consistent with the rest of the codebase.
-        for (auto &ch : _doh_qtype) {
+        for (auto &ch : _qtype) {
             if (ch >= 'a' && ch <= 'z') {
                 ch = static_cast<char>(ch - 'a' + 'A');
             }
@@ -401,7 +402,19 @@ void NetProbeInputStream::start()
                 continue;
             }
             uint32_t port{0};
-            if (!config->config_exists("port") && _type == TestType::TCP) {
+            if (_type == TestType::DNS) {
+                if (config->config_exists("headers")) {
+                    throw ConfigException("per-target 'headers' is not supported for test_type 'dns'");
+                }
+                port = 53;
+                if (config->config_exists("port")) {
+                    auto dns_port = config->config_get<uint64_t>("port");
+                    if (dns_port == 0 || dns_port > 65535) {
+                        throw ConfigException(fmt::format("target '{}' has port {}, which is not between 1 and 65535", key, dns_port));
+                    }
+                    port = static_cast<uint32_t>(dns_port);
+                }
+            } else if (!config->config_exists("port") && _type == TestType::TCP) {
                 throw ConfigException(fmt::format("'{}' does not have key 'port' which is required", key));
             } else if (config->config_exists("port")) {
                 port = static_cast<uint32_t>(config->config_get<uint64_t>("port"));
@@ -434,35 +447,36 @@ void NetProbeInputStream::start()
         }
     }
 
-    if (_type == TestType::DOH) {
-        if (_doh_qname.empty()) {
-            throw ConfigException("netprobe: 'qname' is required when test_type is 'doh'");
+    // the question of a doh or dns query
+    if (_type == TestType::DOH || _type == TestType::DNS) {
+        if (_qname.empty()) {
+            throw ConfigException(fmt::format("netprobe: 'qname' is required when test_type is '{}'", test_type_name(_type)));
         }
         // Reject names outside DNS limits (RFC 1035): total presentation length <= 253, each label
         // 1..63 chars. An invalid name would otherwise make DnsLayer::addQuery() fail at probe start.
-        if (_doh_qname.size() > 253) {
-            throw ConfigException(fmt::format("netprobe: qname '{}' exceeds the 253-character DNS name limit", _doh_qname));
+        if (_qname.size() > 253) {
+            throw ConfigException(fmt::format("netprobe: qname '{}' exceeds the 253-character DNS name limit", _qname));
         }
         // "." is the DNS root — a valid name with no labels (e.g. probing the root NS set). Skip the
-        // per-label checks for it; DohProbe builds the root query from an empty name.
-        if (_doh_qname != ".") {
+        // per-label checks for it; the probes build the root query from an empty name.
+        if (_qname != ".") {
             size_t label_len = 0;
-            for (char ch : _doh_qname) {
+            for (char ch : _qname) {
                 if (ch == '.') {
                     if (label_len == 0) {
-                        throw ConfigException(fmt::format("netprobe: qname '{}' has an empty DNS label", _doh_qname));
+                        throw ConfigException(fmt::format("netprobe: qname '{}' has an empty DNS label", _qname));
                     }
                     label_len = 0;
                 } else if (++label_len > 63) {
-                    throw ConfigException(fmt::format("netprobe: qname '{}' has a DNS label longer than 63 characters", _doh_qname));
+                    throw ConfigException(fmt::format("netprobe: qname '{}' has a DNS label longer than 63 characters", _qname));
                 }
             }
             if (label_len == 0) {
-                throw ConfigException(fmt::format("netprobe: qname '{}' has an empty DNS label", _doh_qname));
+                throw ConfigException(fmt::format("netprobe: qname '{}' has an empty DNS label", _qname));
             }
         }
-        if (visor::lib::dns::QTypeNumbers.find(_doh_qtype) == visor::lib::dns::QTypeNumbers.end()) {
-            throw ConfigException(fmt::format("netprobe: unknown qtype '{}'", _doh_qtype));
+        if (visor::lib::dns::QTypeNumbers.find(_qtype) == visor::lib::dns::QTypeNumbers.end()) {
+            throw ConfigException(fmt::format("netprobe: unknown qtype '{}'", _qtype));
         }
     }
 
@@ -483,7 +497,7 @@ void NetProbeInputStream::start()
             }
         }
     }
-    // proxy/tls are shared http+doh transport options; not meaningful for ping/tcp/udp.
+    // proxy/tls are shared http+doh transport options; not meaningful for ping/tcp/dns.
     if (_type != TestType::HTTP && _type != TestType::DOH) {
         if (config_exists("proxy")) {
             throw ConfigException("'proxy' is only supported for test_type 'http' or 'doh'");
@@ -530,11 +544,6 @@ void NetProbeInputStream::start()
             throw ConfigException("netprobe: 'proxy' value is invalid");
         }
     }
-    // a valid test_type that no probe runs yet: refused before the loop is created
-    if (_type == TestType::UDP) {
-        throw ConfigException("Test type currently not supported");
-    }
-
     _create_netprobe_loop();
 
     _running = true;
@@ -577,6 +586,14 @@ void NetProbeInputStream::_doh_result_cb(uint16_t http_status, uint8_t rcode, bo
     std::shared_lock lock(_input_mutex);
     for (auto &proxy : _event_proxies) {
         static_cast<NetProbeInputEventProxy *>(proxy.get())->probe_doh_result_cb(http_status, rcode, parse_ok, cert_expiry_epoch, t, name, stamp);
+    }
+}
+
+void NetProbeInputStream::_dns_result_cb(uint8_t rcode, bool parse_ok, uint64_t rtt_us, const std::string &name, timespec stamp)
+{
+    std::shared_lock lock(_input_mutex);
+    for (auto &proxy : _event_proxies) {
+        static_cast<NetProbeInputEventProxy *>(proxy.get())->probe_dns_result_cb(rcode, parse_ok, rtt_us, name, stamp);
     }
 }
 
@@ -646,6 +663,9 @@ void NetProbeInputStream::_create_netprobe_loop()
             probe = std::make_unique<PingProbe>(_id, ip.first, ip.second.ip, std::string());
         } else if (_type == TestType::TCP) {
             probe = std::make_unique<TcpProbe>(_id, ip.first, ip.second.ip, std::string(), ip.second.port);
+        } else if (_type == TestType::DNS) {
+            probe = std::make_unique<DnsProbe>(_id, ip.first, ip.second.ip, std::string(), ip.second.port, _qname, _qtype,
+                [this](uint8_t rcode, bool parse_ok, uint64_t rtt_us, const std::string &name, timespec stamp) { _dns_result_cb(rcode, parse_ok, rtt_us, name, stamp); });
         } else {
             throw NetProbeException(fmt::format("Test type currently not supported"));
         }
@@ -664,6 +684,10 @@ void NetProbeInputStream::_create_netprobe_loop()
             probe = std::make_unique<PingProbe>(_id, dns.first, pcpp::IPAddress(), dns.second.dns, dns.second.force_ipv6);
         } else if (_type == TestType::TCP) {
             probe = std::make_unique<TcpProbe>(_id, dns.first, pcpp::IPAddress(), dns.second.dns, dns.second.port, dns.second.force_ipv6);
+        } else if (_type == TestType::DNS) {
+            probe = std::make_unique<DnsProbe>(_id, dns.first, pcpp::IPAddress(), dns.second.dns, dns.second.port, _qname, _qtype,
+                [this](uint8_t rcode, bool parse_ok, uint64_t rtt_us, const std::string &name, timespec stamp) { _dns_result_cb(rcode, parse_ok, rtt_us, name, stamp); },
+                dns.second.force_ipv6);
         } else {
             throw NetProbeException(fmt::format("Test type currently not supported"));
         }
@@ -709,7 +733,7 @@ void NetProbeInputStream::_create_netprobe_loop()
         if (auto it = _http_target_resolve.find(key); it != _http_target_resolve.end()) {
             resolve = it->second;
         }
-        auto probe = std::make_unique<DohProbe>(_id, key, url, _doh_method, _doh_qname, _doh_qtype, _http_client, _http_opts, ip_resolve, resolve,
+        auto probe = std::make_unique<DohProbe>(_id, key, url, _doh_method, _qname, _qtype, _http_client, _http_opts, ip_resolve, resolve,
             [this](uint16_t http_status, uint8_t rcode, bool parse_ok, uint64_t cert_expiry_epoch, visor::http::HttpTimings t, const std::string &name, timespec stamp) {
                 _doh_result_cb(http_status, rcode, parse_ok, cert_expiry_epoch, t, name, stamp);
             });

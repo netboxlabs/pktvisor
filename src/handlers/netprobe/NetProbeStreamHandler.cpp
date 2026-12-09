@@ -70,6 +70,7 @@ void NetProbeStreamHandler::start()
         _heartbeat_connection = _netprobe_proxy->heartbeat_signal.connect(&NetProbeStreamHandler::heartbeat, this);
         _probe_http_result_connection = _netprobe_proxy->probe_http_result_signal.connect(&NetProbeStreamHandler::probe_signal_http_result, this);
         _probe_doh_result_connection = _netprobe_proxy->probe_doh_result_signal.connect(&NetProbeStreamHandler::probe_signal_doh_result, this);
+        _probe_dns_result_connection = _netprobe_proxy->probe_dns_result_signal.connect(&NetProbeStreamHandler::probe_signal_dns_result, this);
     }
 
     _running = true;
@@ -88,6 +89,7 @@ void NetProbeStreamHandler::stop()
         _heartbeat_connection.disconnect();
         _probe_http_result_connection.disconnect();
         _probe_doh_result_connection.disconnect();
+        _probe_dns_result_connection.disconnect();
     }
 
     _running = false;
@@ -150,6 +152,8 @@ void NetProbeStreamHandler::probe_signal_fail(ErrorType error, TestType type, co
         _metrics->process_netprobe_http_failure(error, name);
     } else if (type == TestType::DOH) {
         _metrics->process_netprobe_doh_failure(error, name);
+    } else if (type == TestType::DNS) {
+        _metrics->process_netprobe_dns_failure(error, name);
     } else {
         _metrics->process_failure(error, name);
     }
@@ -163,6 +167,11 @@ void NetProbeStreamHandler::probe_signal_http_result(visor::http::HttpSample sam
 void NetProbeStreamHandler::probe_signal_doh_result(uint16_t http_status, uint8_t rcode, bool parse_ok, uint64_t cert_expiry_epoch, visor::http::HttpTimings timings, const std::string &name, timespec stamp)
 {
     _metrics->process_netprobe_doh_result(http_status, rcode, parse_ok, cert_expiry_epoch, timings, name, stamp);
+}
+
+void NetProbeStreamHandler::probe_signal_dns_result(uint8_t rcode, bool parse_ok, uint64_t rtt_us, const std::string &name, timespec stamp)
+{
+    _metrics->process_netprobe_dns_result(rcode, parse_ok, rtt_us, name, stamp);
 }
 
 void NetProbeMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Metric::Aggregate agg_operator)
@@ -709,6 +718,25 @@ void NetProbeMetricsManager::process_netprobe_http_failure(ErrorType error, cons
     live_bucket()->process_failure(error, target);
 }
 
+// A DNS answer, from a DoH or a DNS probe: NOERROR is a success, and any other rcode, or an answer that did not
+// parse, a dns_response_failure. top_rcodes counts each by name.
+static void count_dns_answer(Target &t, uint8_t rcode, bool parse_ok)
+{
+    std::string rname;
+    if (!parse_ok) {
+        rname = "PARSE_ERROR";
+    } else {
+        auto it = visor::lib::dns::RCodeNames.find(rcode);
+        rname = (it != visor::lib::dns::RCodeNames.end()) ? it->second : std::to_string(rcode);
+    }
+    t.top_rcodes.update(rname);
+    if (parse_ok && rcode == 0) {
+        ++t.successes;
+    } else {
+        ++t.dns_response_failures;
+    }
+}
+
 void NetProbeMetricsBucket::process_netprobe_doh(bool deep, uint16_t http_status, uint8_t rcode, bool parse_ok, uint64_t cert_expiry_epoch, const visor::http::HttpTimings &timings, const std::string &target)
 {
     std::unique_lock lock(_mutex);
@@ -724,19 +752,7 @@ void NetProbeMetricsBucket::process_netprobe_doh(bool deep, uint16_t http_status
             t.tls_cert_expiry_epoch = cert_expiry_epoch;
         }
         if (http_status >= 200 && http_status < 400) {
-            std::string rname;
-            if (!parse_ok) {
-                rname = "PARSE_ERROR";
-            } else {
-                auto it = visor::lib::dns::RCodeNames.find(rcode);
-                rname = (it != visor::lib::dns::RCodeNames.end()) ? it->second : std::to_string(rcode);
-            }
-            t.top_rcodes.update(rname);
-            if (parse_ok && rcode == 0) {
-                ++t.successes;
-            } else {
-                ++t.dns_response_failures;
-            }
+            count_dns_answer(t, rcode, parse_ok);
         } else {
             ++t.http_status_failures;
         }
@@ -764,6 +780,42 @@ void NetProbeMetricsManager::process_netprobe_doh_result(uint16_t http_status, u
 }
 
 void NetProbeMetricsManager::process_netprobe_doh_failure(ErrorType error, const std::string &target)
+{
+    timespec stamp;
+    std::timespec_get(&stamp, TIME_UTC);
+    new_event(stamp);
+    live_bucket()->process_attempts(_deep_sampling_now, target, true);
+    live_bucket()->process_failure(error, target);
+}
+
+void NetProbeMetricsBucket::process_netprobe_dns(bool deep, uint8_t rcode, bool parse_ok, uint64_t rtt_us, const std::string &target)
+{
+    std::unique_lock lock(_mutex);
+
+    auto &t = get_or_create_target(target);
+    t.doh = true;
+
+    if (counting()) {
+        count_dns_answer(t, rcode, parse_ok);
+    }
+
+    if (deep && group_enabled(group::NetProbeMetrics::Histograms)) {
+        t.h_time_us.update(rtt_us);
+    }
+    if (deep && group_enabled(group::NetProbeMetrics::Quantiles)) {
+        t.q_time_us.update(rtt_us);
+    }
+}
+
+void NetProbeMetricsManager::process_netprobe_dns_result(uint8_t rcode, bool parse_ok, uint64_t rtt_us, const std::string &target, timespec stamp)
+{
+    new_event(stamp);
+    live_bucket()->process_attempts(_deep_sampling_now, target, true);
+    live_bucket()->process_netprobe_dns(_deep_sampling_now, rcode, parse_ok, rtt_us, target);
+}
+
+// an attempt, unlike process_failure: the dns probe reports each attempt once, as a result or as a failure
+void NetProbeMetricsManager::process_netprobe_dns_failure(ErrorType error, const std::string &target)
 {
     timespec stamp;
     std::timespec_get(&stamp, TIME_UTC);

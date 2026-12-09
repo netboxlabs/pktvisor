@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "DohProbe.h"
+#include "DnsMessage.h"
 #include "NetProbeException.h"
 #include "dns.h"
 #ifdef __GNUC__
@@ -15,26 +16,11 @@
 #ifdef __GNUC__
 #pragma GCC diagnostic pop
 #endif
-#include <cctype>
 #include <cstring>
 #include <memory>
 #include <spdlog/spdlog.h>
 
 namespace visor::input::netprobe {
-
-// Case-insensitive string equality (DNS names compare case-insensitively).
-static bool iequals(const std::string &a, const std::string &b)
-{
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
-            return false;
-        }
-    }
-    return true;
-}
 
 // RFC 8484: a DoH response must be Content-Type application/dns-message. Compare the media type
 // case-insensitively, ignoring any parameters (e.g. "; charset=...") and surrounding whitespace.
@@ -48,29 +34,6 @@ static bool doh_content_type_ok(const std::string &ct)
     auto last = base.find_last_not_of(" \t");
     base = base.substr(first, last - first + 1);
     return iequals(base, "application/dns-message");
-}
-
-// Verify the response's answer + authority sections fully parsed. pcpp's getAnswerCount()/
-// getAuthorityCount() return the HEADER-DECLARED counts, while parseResources() silently stops at
-// the first record that runs past the buffer — so a truncated/malformed section leaves the parsed
-// record list shorter than declared. Comparing parsed vs declared catches that. A valid NODATA
-// response (0 answers) passes (declared==parsed==0). The additional section is intentionally NOT
-// checked: it commonly carries an EDNS OPT record, and we don't want any OPT-parsing edge case to
-// false-reject a healthy resolver.
-static bool doh_response_fully_parsed(pcpp::DnsLayer &dns)
-{
-    size_t answers_parsed = 0;
-    for (auto *r = dns.getFirstAnswer(); r != nullptr; r = dns.getNextAnswer(r)) {
-        ++answers_parsed;
-    }
-    if (answers_parsed < dns.getAnswerCount()) {
-        return false;
-    }
-    size_t authority_parsed = 0;
-    for (auto *r = dns.getFirstAuthority(); r != nullptr; r = dns.getNextAuthority(r)) {
-        ++authority_parsed;
-    }
-    return authority_parsed >= dns.getAuthorityCount();
 }
 
 // RFC 4648 §5 base64url, no padding (for DoH GET ?dns=).
@@ -102,19 +65,16 @@ bool DohProbe::start(std::shared_ptr<uvw::loop> io_loop)
         return false;
     }
     // Build the DNS query once (qname/qtype are stream-fixed). qname/qtype were validated at config
-    // time, but guard addQuery()'s nullable return so a bad name can never yield a zero-question
-    // probe or use a half-built buffer.
-    pcpp::DnsLayer q;
+    // time, but guard the build so a bad name can never yield a zero-question probe.
     _qtype_code = visor::lib::dns::QTypeNumbers.at(_qtype);
     // pcpp encodes/decodes the DNS root as an empty name (a single 0x00), not "." — so build the
     // query (and later compare the echoed question) using "" for the root.
-    _wire_qname = (_qname == ".") ? std::string() : _qname;
-    if (!q.addQuery(_wire_qname, static_cast<pcpp::DnsType>(_qtype_code), pcpp::DNS_CLASS_IN)) {
+    _wire_qname = dns_wire_qname(_qname);
+    // transaction ID 0, per RFC 8484 §4.1
+    _query_wire = build_dns_query(_wire_qname, _qtype_code);
+    if (_query_wire.empty()) {
         throw NetProbeException("netprobe doh: failed to build DNS query for qname '" + _qname + "'");
     }
-    q.getDnsHeader()->recursionDesired = 1;
-    q.getDnsHeader()->transactionID = 0; // RFC 8484 §4.1
-    _query_wire.assign(reinterpret_cast<const char *>(q.getData()), q.getDataLen());
     if (_method == "GET") {
         _get_url = _url + (_url.find('?') == std::string::npos ? "?" : "&") + "dns=" + base64url(_query_wire);
     }
@@ -186,7 +146,7 @@ bool DohProbe::start(std::shared_ptr<uvw::loop> io_loop)
                         // Validate the response echoes our question (qname + qtype) per RFC 8484,
                         // so a mismatched/unrelated answer isn't counted as a success.
                         auto *query = dns.getFirstQuery();
-                        if (!(query && static_cast<uint16_t>(query->getDnsType()) == qtype_code && iequals(query->getName(), qname))) {
+                        if (!dns_question_matches(dns, qname, qtype_code)) {
                             if (logger) {
                                 logger->debug("netprobe doh[{}]: response question mismatch (got '{}' type {})", name,
                                     query ? query->getName() : std::string("<none>"), query ? static_cast<int>(query->getDnsType()) : -1);
@@ -196,7 +156,7 @@ bool DohProbe::start(std::shared_ptr<uvw::loop> io_loop)
                             if (logger) {
                                 logger->debug("netprobe doh[{}]: response has the TC (truncated) bit set", name);
                             }
-                        } else if (!doh_response_fully_parsed(dns)) {
+                        } else if (!dns_response_fully_parsed(dns)) {
                             // A declared answer/authority record failed to parse (truncated/malformed).
                             if (logger) {
                                 logger->debug("netprobe doh[{}]: response truncated/malformed (a declared record did not parse)", name);

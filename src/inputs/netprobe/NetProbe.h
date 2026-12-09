@@ -31,7 +31,7 @@ enum class ErrorType {
 enum class TestType {
     Ping,
     HTTP,
-    UDP,
+    DNS,
     TCP,
     DOH
 };

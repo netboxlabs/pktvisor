@@ -1,0 +1,236 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+#include "DnsProbe.h"
+
+#include "DnsMessage.h"
+#include "NetProbeException.h"
+#include "dns.h"
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wzero-as-null-pointer-constant"
+#endif
+#include <pcapplusplus/DnsLayer.h>
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
+#include <cstring>
+#include <memory>
+
+namespace visor::input::netprobe {
+
+bool DnsProbe::start(std::shared_ptr<uvw::loop> io_loop)
+{
+    if (_init || ((_ip.isIPv4() ? _ip.getIPv4() == pcpp::IPv4Address::Zero : _ip.getIPv6() == pcpp::IPv6Address::Zero) && _dns.empty())) {
+        return false;
+    }
+
+    // qname and qtype were validated with the config
+    _qtype_code = visor::lib::dns::QTypeNumbers.at(_qtype);
+    _wire_qname = dns_wire_qname(_qname);
+    _query_wire = build_dns_query(_wire_qname, _qtype_code);
+    if (_query_wire.empty()) {
+        throw NetProbeException("netprobe dns: failed to build DNS query for qname '" + _qname + "'");
+    }
+
+    // transaction IDs come from the OS's entropy, as libuv reads it, rather than std::random_device, which can
+    // fault on some hardware
+    uint64_t seed{0};
+    if (uv_random(nullptr, nullptr, &seed, sizeof(seed), 0, nullptr) != 0) {
+        seed = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^ reinterpret_cast<uintptr_t>(this);
+    }
+    _rng.seed(static_cast<std::mt19937::result_type>(seed ^ (seed >> 32)));
+
+    if (_dns.empty()) {
+        _ip_str = _ip.toString();
+    }
+
+    _io_loop = io_loop;
+    _interval_timer = _io_loop->resource<uvw::timer_handle>();
+    _timeout_timer = _io_loop->resource<uvw::timer_handle>();
+    if (!_interval_timer || !_timeout_timer) {
+        throw NetProbeException("Netprobe - unable to initialize interval TimerHandle");
+    }
+
+    _timeout_timer->on<uvw::timer_event>([this](const auto &, auto &) {
+        if (!_pending) {
+            return;
+        }
+        // the loop clock can lag the attempt's start, so the timer can fire before the attempt has run for
+        // timeout_msec: it is put off until then
+        auto timeout = std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(_config.timeout_msec));
+        auto age = std::chrono::steady_clock::now() - _attempt_start;
+        if (age < timeout) {
+            auto wait = std::chrono::ceil<std::chrono::milliseconds>(timeout - age);
+            _timeout_timer->start(uvw::timer_handle::time{static_cast<uint64_t>(wait.count())}, uvw::timer_handle::time{0});
+            return;
+        }
+        _pending = false;
+        _close_attempt();
+        _fail(ErrorType::Timeout, TestType::DNS, _name);
+    });
+
+    _interval_timer->on<uvw::timer_event>([this](const auto &, auto &) {
+        if (!_drop_attempt()) {
+            return;
+        }
+        if (!_dns.empty()) {
+            bool first_match = !_force_ipv6.has_value();
+            bool want_ipv4 = _force_ipv6.has_value() && !*_force_ipv6;
+            _ip_str = _resolve_dns(first_match, want_ipv4).first;
+            if (_ip_str.empty()) {
+                _fail(ErrorType::DnsLookupFailure, TestType::DNS, _name);
+                return;
+            }
+        }
+        _perform_dns_query();
+    });
+
+    _interval_timer->start(uvw::timer_handle::time{0}, uvw::timer_handle::time{_config.interval_msec});
+    _init = true;
+    return true;
+}
+
+bool DnsProbe::_drop_attempt()
+{
+    if (_pending) {
+        // a tick can come early for an attempt that started late, behind a blocked loop or a slow lookup of the
+        // target's name: the tick is put off until that attempt has run for timeout_msec
+        auto timeout = std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(_config.timeout_msec));
+        auto age = std::chrono::steady_clock::now() - _attempt_start;
+        if (age < timeout) {
+            auto wait = std::chrono::ceil<std::chrono::milliseconds>(timeout - age);
+            _interval_timer->start(uvw::timer_handle::time{static_cast<uint64_t>(wait.count())}, uvw::timer_handle::time{_config.interval_msec});
+            return false;
+        }
+        // its timeout timer is due in the same pass of the loop, after this tick
+        _pending = false;
+        _fail(ErrorType::Timeout, TestType::DNS, _name);
+    }
+    _close_attempt();
+    return true;
+}
+
+void DnsProbe::_close_attempt()
+{
+    if (_timeout_timer && !_timeout_timer->closing()) {
+        _timeout_timer->stop();
+    }
+    if (_client && !_client->closing()) {
+        _client->close();
+    }
+}
+
+void DnsProbe::_perform_dns_query()
+{
+    // built here rather than by uvw's connect(ip, port), which cuts an IPv6 address down to a 16-byte sockaddr
+    sockaddr_storage addr{};
+    if (uv_ip4_addr(_ip_str.c_str(), static_cast<int>(_dst_port), reinterpret_cast<sockaddr_in *>(&addr)) != 0
+        && uv_ip6_addr(_ip_str.c_str(), static_cast<int>(_dst_port), reinterpret_cast<sockaddr_in6 *>(&addr)) != 0) {
+        _fail(ErrorType::InvalidIp, TestType::DNS, _name);
+        return;
+    }
+
+    // a socket per attempt: a fresh source port, and a reply to an earlier attempt never reaches this one
+    _client = _io_loop->resource<uvw::udp_handle>();
+    if (!_client) {
+        _fail(ErrorType::SocketError, TestType::DNS, _name);
+        return;
+    }
+    _client->on<uvw::udp_data_event>([this](const uvw::udp_data_event &event, uvw::udp_handle &handle) {
+        if (_pending && &handle == _client.get()) {
+            _on_datagram(event.data.get(), event.length);
+        }
+    });
+    // the socket is connected, so an ICMP port or host unreachable from the resolver's address comes back as an error
+    _client->on<uvw::error_event>([this](const uvw::error_event &, uvw::udp_handle &handle) {
+        if (_pending && &handle == _client.get()) {
+            _pending = false;
+            _close_attempt();
+            _fail(ErrorType::ConnectFailure, TestType::DNS, _name);
+        } else if (!handle.closing()) {
+            handle.close();
+        }
+    });
+
+    // connected, so the kernel passes on only datagrams from the resolver's address and port
+    if (_client->connect(reinterpret_cast<const sockaddr &>(addr)) != 0) {
+        _client->close();
+        _fail(ErrorType::ConnectFailure, TestType::DNS, _name);
+        return;
+    }
+    if (_client->recv() != 0) {
+        _client->close();
+        _fail(ErrorType::SocketError, TestType::DNS, _name);
+        return;
+    }
+
+    _xid = static_cast<uint16_t>(_rng() & 0xffff);
+    std::string query = _query_wire;
+    query[0] = static_cast<char>(_xid >> 8);
+    query[1] = static_cast<char>(_xid & 0xff);
+    uv_buf_t buf = uv_buf_init(query.data(), static_cast<unsigned int>(query.size()));
+    _attempt_start = std::chrono::steady_clock::now();
+    // uvw's send() always passes an address, which a connected socket refuses
+    if (uv_udp_try_send(_client->raw(), &buf, 1, nullptr) < 0) {
+        _client->close();
+        _fail(ErrorType::ConnectFailure, TestType::DNS, _name);
+        return;
+    }
+    _pending = true;
+    _timeout_timer->start(uvw::timer_handle::time{_config.timeout_msec}, uvw::timer_handle::time{0});
+}
+
+void DnsProbe::_on_datagram(const char *data, size_t len)
+{
+    auto received = std::chrono::steady_clock::now();
+    // anything but the reply to this attempt's query is ignored, and the attempt keeps waiting for it
+    if (len < sizeof(pcpp::dnshdr)) {
+        return;
+    }
+    uint16_t xid = static_cast<uint16_t>((static_cast<uint8_t>(data[0]) << 8) | static_cast<uint8_t>(data[1]));
+    if (xid != _xid) {
+        return;
+    }
+    // a detached pcpp::DnsLayer owns its buffer and delete[]s it, so it gets a new[] copy
+    auto rawbuf = std::make_unique<uint8_t[]>(len);
+    std::memcpy(rawbuf.get(), data, len);
+    pcpp::DnsLayer dns(rawbuf.release(), len, nullptr, nullptr);
+    auto *header = dns.getDnsHeader();
+    if (header->queryOrResponse != 1 || !dns_question_matches(dns, _wire_qname, _qtype_code)) {
+        return;
+    }
+    // a truncated reply (TC) is an answer with its rcode, though its sections are incomplete
+    bool parse_ok = header->truncation || dns_response_fully_parsed(dns);
+    uint8_t rcode = parse_ok ? static_cast<uint8_t>(header->responseCode) : 0;
+    auto rtt_us = std::chrono::duration_cast<std::chrono::microseconds>(received - _attempt_start).count();
+
+    _pending = false;
+    _close_attempt();
+    timespec stamp;
+    std::timespec_get(&stamp, TIME_UTC);
+    _dns_result(rcode, parse_ok, static_cast<uint64_t>(rtt_us), _name, stamp);
+}
+
+bool DnsProbe::stop()
+{
+    // Called on the loop thread (from NetProbeInputStream's async stop callback),
+    // so closing the handles here is safe and leaves the loop quiescent for close().
+    _pending = false;
+    if (_interval_timer && !_interval_timer->closing()) {
+        _interval_timer->stop();
+        _interval_timer->close();
+    }
+    if (_timeout_timer && !_timeout_timer->closing()) {
+        _timeout_timer->stop();
+        _timeout_timer->close();
+    }
+    if (_client && !_client->closing()) {
+        _client->close();
+    }
+    return true;
+}
+}

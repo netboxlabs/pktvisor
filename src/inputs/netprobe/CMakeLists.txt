@@ -3,6 +3,8 @@ message(STATUS "Input Module: Net Probe")
 add_library(VisorInputNetProbe STATIC
         NetProbeInputModulePlugin.cpp
         NetProbeInputStream.cpp
+        DnsMessage.cpp
+        DnsProbe.cpp
         DohProbe.cpp
         HttpProbe.cpp
         PingProbe.cpp
