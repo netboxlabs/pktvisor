@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
 
 #include <catch2/catch_test_macros.hpp>
@@ -32,6 +33,8 @@ class TlsCollector
     std::mutex _mutex;
     std::condition_variable _pushed;
     int _pushes{0};
+    // the TLS server name the last push was sent with
+    std::string _sni;
     int _port{0};
 
 public:
@@ -44,10 +47,11 @@ public:
         if (max_version) {
             REQUIRE(SSL_CTX_set_max_proto_version(static_cast<SSL_CTX *>(_server.tls_context()), max_version) == 1);
         }
-        _server.Post("/v1/metrics", [this](const httplib::Request &, httplib::Response &res) {
+        _server.Post("/v1/metrics", [this](const httplib::Request &req, httplib::Response &res) {
             {
                 std::lock_guard lock(_mutex);
                 ++_pushes;
+                _sni = req.sni();
             }
             _pushed.notify_all();
             res.status = 200;
@@ -84,6 +88,12 @@ public:
     {
         std::lock_guard lock(_mutex);
         return _pushes;
+    }
+
+    std::string sni()
+    {
+        std::lock_guard lock(_mutex);
+        return _sni;
     }
 };
 
@@ -130,6 +140,20 @@ bool connection_within(socket_t listener, std::chrono::milliseconds timeout)
 socket_t accept_within(socket_t listener, std::chrono::milliseconds timeout)
 {
     return connection_within(listener, timeout) ? ::accept(listener, nullptr, nullptr) : INVALID_SOCKET;
+}
+
+// whether name resolves; "localhost." takes a resolver that answers for it, as systemd-resolved and macOS's do, where
+// glibc's and musl's hosts files alone do not
+bool resolves(const char *name)
+{
+    addrinfo hints{};
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo *result = nullptr;
+    if (getaddrinfo(name, nullptr, &hints, &result) != 0) {
+        return false;
+    }
+    freeaddrinfo(result);
+    return true;
 }
 
 // how long a collector waits for the exporter to connect: a test whose exporter never does fails, and does not hang
@@ -509,6 +533,34 @@ TEST_CASE("An OpenTelemetry exporter set up for TLS verifies a collector it reac
         TlsCollector collector(pki.issue("collector", "DNS:collector.test"));
         auto config = collector.config(pki.ca());
         config.endpoint = "localhost";
+        auto otel = std::make_unique<OpenTelemetry>(config, logger);
+        otel->OnInterval(add_metric);
+        CHECK(refused(collector, *sink, "SSL server verification failed: hostname mismatch"));
+    }
+    // A trailing dot makes the name fully qualified. Certificates name hosts without it, and RFC 6066 has the TLS server
+    // name without it too: Go's TLS servers, as the OpenTelemetry Collector's, refuse a handshake whose name has one.
+    SECTION("one reached by a name with a trailing dot gets the push, with the TLS server name without it")
+    {
+        if (!resolves("localhost.")) {
+            SKIP("\"localhost.\" does not resolve here");
+        }
+        TlsCollector collector(pki.issue("collector", "DNS:localhost"));
+        auto config = collector.config(pki.ca());
+        config.endpoint = "localhost.";
+        auto otel = std::make_unique<OpenTelemetry>(config);
+        otel->OnInterval(add_metric);
+        CHECK(collector.pushed_within(FIRST_PUSH));
+        CHECK(collector.sni() == "localhost");
+    }
+    SECTION("one reached by a name with a trailing dot whose certificate names another host does not")
+    {
+        if (!resolves("localhost.")) {
+            SKIP("\"localhost.\" does not resolve here");
+        }
+        auto [logger, sink] = CaptureSink::logger();
+        TlsCollector collector(pki.issue("collector", "DNS:collector.test"));
+        auto config = collector.config(pki.ca());
+        config.endpoint = "localhost.";
         auto otel = std::make_unique<OpenTelemetry>(config, logger);
         otel->OnInterval(add_metric);
         CHECK(refused(collector, *sink, "SSL server verification failed: hostname mismatch"));

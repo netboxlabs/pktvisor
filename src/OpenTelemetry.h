@@ -12,6 +12,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <stdexcept>
+#include <string>
 #include <timer.hpp>
 #ifdef __GNUC__
 #pragma GCC diagnostic push
@@ -36,7 +37,7 @@ struct OtelConfig {
     std::string path{"/v1/metrics"};
     uint32_t port_number{4318};
     uint64_t interval_sec{5};
-    // push over TLS, verifying the collector's certificate and that it names endpoint
+    // push over TLS, verifying the collector's certificate and that it names endpoint, less a trailing dot
     bool tls{false};
     // the only CA certificates (PEM) the collector's certificate is verified against; empty: the system's trusted CAs
     std::string tls_ca;
@@ -67,9 +68,9 @@ class OpenTelemetry
     // whether the last push failed; only the tick reads and writes it
     bool _failing{false};
 
-    // With TLS, the client verifies the collector's certificate, and that it names config.endpoint, against
-    // config.tls_ca or the system's trusted CAs, and writes why it refused one to verify_error. It throws on a file it
-    // cannot use, so a bad setup stops at start.
+    // With TLS, the client verifies the collector's certificate, and that it names config.endpoint, less a trailing
+    // dot, against config.tls_ca or the system's trusted CAs, and writes why it refused one to verify_error. It throws
+    // on a file it cannot use, so a bad setup stops at start.
     static std::unique_ptr<httplib::ClientImpl> make_client(const OtelConfig &config, std::atomic<long> &verify_error)
     {
         auto port = static_cast<int>(config.port_number);
@@ -95,20 +96,53 @@ class OpenTelemetry
             client->enable_system_ca(false);
         }
         // httplib verifies the collector once the handshake is done, by which time the client has sent it its
-        // certificate. Verifying during the handshake ends it first. httplib still verifies afterwards too.
+        // certificate. Verifying during the handshake ends it first. httplib still verifies afterwards too, except the
+        // name of a host given with a trailing dot (below).
         auto ctx = static_cast<SSL_CTX *>(client->tls_context());
         auto param = SSL_CTX_get0_param(ctx);
-        if (X509_VERIFY_PARAM_set1_ip_asc(param, config.endpoint.c_str()) != 1) {
+        auto name = without_trailing_dot(config.endpoint);
+        if (X509_VERIFY_PARAM_set1_ip_asc(param, name.c_str()) != 1) {
             ERR_clear_error();
             X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-            if (X509_VERIFY_PARAM_set1_host(param, config.endpoint.c_str(), 0) != 1) {
+            if (X509_VERIFY_PARAM_set1_host(param, name.c_str(), 0) != 1) {
                 ERR_clear_error();
                 throw std::runtime_error(fmt::format("OpenTelemetry TLS cannot verify a certificate for {}", config.endpoint));
             }
         }
+        // A trailing dot makes the name fully qualified, so the lookup keeps it, as does the Host header. Certificates
+        // name hosts without it, and the TLS server name must not carry it (RFC 6066): Go's TLS servers, as the
+        // OpenTelemetry Collector's, refuse a handshake whose server name does. httplib sends the host as given as the
+        // server name, and checks the certificate against it after the handshake. So the server name drops the dot
+        // here, and that check is left to the one above, which checks the name without it.
+        if (name != config.endpoint) {
+            SSL_CTX_set_info_callback(ctx, drop_server_name_dot);
+            client->enable_server_hostname_verification(false);
+        }
         SSL_CTX_set_app_data(ctx, &verify_error);
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, record_verify_error);
         return client;
+    }
+
+    // host without one trailing dot
+    static std::string without_trailing_dot(const std::string &host)
+    {
+        return host.size() > 1 && host.back() == '.' ? host.substr(0, host.size() - 1) : host;
+    }
+
+    // At the start of a handshake, before the client sends its hello, drops a trailing dot from the server name it sends
+    static void drop_server_name_dot(const SSL *ssl, int where, int)
+    {
+        if (!(where & SSL_CB_HANDSHAKE_START)) {
+            return;
+        }
+        auto sent = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+        if (!sent) {
+            return;
+        }
+        auto name = without_trailing_dot(sent);
+        if (name != sent) {
+            SSL_set_tlsext_host_name(const_cast<SSL *>(ssl), name.c_str());
+        }
     }
 
     // OpenSSL ends the handshake on the first error, so this keeps the error that refused the certificate

@@ -617,6 +617,8 @@ With `--otel-tls`, it pushes over HTTPS and verifies the collector:
 * The collector's certificate must name `--otel-host`, as a DNS name or an IP address, and chain to a CA the system
   trusts. For a collector whose certificate is self-signed or signed by a private CA, give that CA (PEM) with
   `--otel-tls-ca`. `pktvisord` then trusts only the CAs in that file.
+* A name that ends in a dot, such as `collector.example.`, is looked up with the dot. The certificate is checked
+  against the name without it, which is also the TLS server name `pktvisord` sends.
 * For a collector that asks for a client certificate, give one with `--otel-tls-cert`, and its key with
   `--otel-tls-key`. `pktvisord` sends it only to a collector it has verified.
 * A CA, certificate or key file that `pktvisord` cannot use stops it at startup, with the file's name. There is no
@@ -628,7 +630,7 @@ pktvisord --otel --otel-tls --otel-host collector.example \
   --otel-tls-cert /etc/pktvisor/pktvisor.pem --otel-tls-key /etc/pktvisor/pktvisor-key.pem eth0
 ```
 
-In a configuration file, the same options go under `visor.config`. Give `otel_path` whenever you give `otel_host`:
+In a configuration file, the same options go under `visor.config`:
 
 ```yaml
 version: "1.0"
@@ -637,7 +639,6 @@ visor:
   config:
     otel: true
     otel_host: collector.example
-    otel_path: /v1/metrics
     otel_tls: true
     otel_tls_ca: /etc/pktvisor/collector-ca.pem
 ```
