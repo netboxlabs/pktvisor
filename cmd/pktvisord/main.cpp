@@ -10,6 +10,7 @@
 #include "CrashpadHandler.h"
 #include "HandlerManager.h"
 #include "InputStreamManager.h"
+#include "OtelTlsSettings.h"
 #include "Policies.h"
 #include "visor_config.h"
 #include <docopt/docopt.h>
@@ -158,14 +159,11 @@ struct CmdOptions {
 
     struct Opentelemetry {
         bool otel_support{false};
-        bool tls_support{false};
         std::optional<unsigned int> interval;
         std::optional<unsigned int> port;
         std::optional<std::string> host;
         std::optional<std::string> path;
-        std::optional<std::string> tls_ca;
-        std::optional<std::string> tls_cert;
-        std::optional<std::string> tls_key;
+        OtelTlsSettings tls;
     };
     Opentelemetry otel_setup;
 
@@ -320,7 +318,7 @@ void fill_cmd_options(std::map<std::string, docopt::value> args, CmdOptions &opt
     }
 
     options.otel_setup.otel_support = (config["otel"] && config["otel"].as<bool>()) || args["--otel"].asBool();
-    options.otel_setup.tls_support = (config["otel_tls"] && config["otel_tls"].as<bool>()) || args["--otel-tls"].asBool();
+    options.otel_setup.tls.enable = (config["otel_tls"] && config["otel_tls"].as<bool>()) || args["--otel-tls"].asBool();
 
     if (args["--otel-host"]) {
         options.otel_setup.host = args["--otel-host"].asString();
@@ -354,28 +352,12 @@ void fill_cmd_options(std::map<std::string, docopt::value> args, CmdOptions &opt
         options.otel_setup.interval = 5;
     }
 
-    // a key with no value, such as a template's unset variable, is null, which would read as the file "null"
-    auto file_setting = [&config](const char *key) {
-        return config[key].IsNull() ? std::string() : config[key].as<std::string>();
+    auto tls_file = [&args, &config](const char *flag, const char *key) {
+        return otel_tls_file(args[flag] ? std::optional(args[flag].asString()) : std::nullopt, config, key);
     };
-
-    if (args["--otel-tls-ca"]) {
-        options.otel_setup.tls_ca = args["--otel-tls-ca"].asString();
-    } else if (config["otel_tls_ca"]) {
-        options.otel_setup.tls_ca = file_setting("otel_tls_ca");
-    }
-
-    if (args["--otel-tls-cert"]) {
-        options.otel_setup.tls_cert = args["--otel-tls-cert"].asString();
-    } else if (config["otel_tls_cert"]) {
-        options.otel_setup.tls_cert = file_setting("otel_tls_cert");
-    }
-
-    if (args["--otel-tls-key"]) {
-        options.otel_setup.tls_key = args["--otel-tls-key"].asString();
-    } else if (config["otel_tls_key"]) {
-        options.otel_setup.tls_key = file_setting("otel_tls_key");
-    }
+    options.otel_setup.tls.ca = tls_file("--otel-tls-ca", "otel_tls_ca");
+    options.otel_setup.tls.cert = tls_file("--otel-tls-cert", "otel_tls_cert");
+    options.otel_setup.tls.key = tls_file("--otel-tls-key", "otel_tls_key");
 
     options.module.list = (config["module_list"] && config["module_list"].as<bool>()) || args["--module-list"].asBool();
 
@@ -639,29 +621,8 @@ int main(int argc, char *argv[])
     OtelConfig otel_config;
     if (options.otel_setup.otel_support) {
         otel_config.enable = true;
-        if (options.otel_setup.tls_support) {
-            // an empty file name, such as a template's unset variable, would otherwise mean the system's CAs or no
-            // client certificate
-            for (const auto &[setting, file] : {std::pair{"--otel-tls-ca (otel_tls_ca)", &options.otel_setup.tls_ca},
-                     std::pair{"--otel-tls-cert (otel_tls_cert)", &options.otel_setup.tls_cert},
-                     std::pair{"--otel-tls-key (otel_tls_key)", &options.otel_setup.tls_key}}) {
-                if (file->has_value() && file->value().empty()) {
-                    logger->error("{} is empty: give a file, or leave it out", setting);
-                    exit(EXIT_FAILURE);
-                }
-            }
-            if (options.otel_setup.tls_key.has_value() != options.otel_setup.tls_cert.has_value()) {
-                logger->error("--otel-tls-cert and --otel-tls-key (otel_tls_cert and otel_tls_key) go together: give both or neither");
-                exit(EXIT_FAILURE);
-            }
-            otel_config.tls = true;
-            otel_config.tls_ca = options.otel_setup.tls_ca.value_or("");
-            otel_config.tls_cert = options.otel_setup.tls_cert.value_or("");
-            otel_config.tls_key = options.otel_setup.tls_key.value_or("");
-            logger->info("Enabling OTEL TLS, trusting {}{}", otel_config.tls_ca.empty() ? "the system's CAs" : otel_config.tls_ca,
-                otel_config.tls_cert.empty() ? "" : fmt::format(", with client cert {} and key {}", otel_config.tls_cert, otel_config.tls_key));
-        } else if (options.otel_setup.tls_ca.has_value() || options.otel_setup.tls_cert.has_value() || options.otel_setup.tls_key.has_value()) {
-            logger->warn("--otel-tls-ca, --otel-tls-cert and --otel-tls-key (otel_tls_ca, otel_tls_cert and otel_tls_key) do nothing without --otel-tls (otel_tls): pushing without TLS");
+        if (!configure_otel_tls(otel_config, options.otel_setup.tls, *logger)) {
+            exit(EXIT_FAILURE);
         }
         otel_config.path = options.otel_setup.path.value();
         otel_config.endpoint = options.otel_setup.host.value();

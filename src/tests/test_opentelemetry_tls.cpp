@@ -1,3 +1,5 @@
+#include "CoreRegistry.h"
+#include "CoreServer.h"
 #include "OpenTelemetry.h"
 #include "capture_sink.h"
 #include "test_pki.h"
@@ -488,6 +490,31 @@ TEST_CASE("An OpenTelemetry exporter set up for TLS pushes nothing to a collecto
     }
 }
 
+// An endpoint that is not an IP address is checked against the DNS names in the collector's certificate.
+TEST_CASE("An OpenTelemetry exporter set up for TLS verifies a collector it reaches by name", "[opentelemetry][tls]")
+{
+    TestPki pki;
+    SECTION("one whose certificate names it gets the push")
+    {
+        TlsCollector collector(pki.issue("collector", "DNS:localhost"));
+        auto config = collector.config(pki.ca());
+        config.endpoint = "localhost";
+        auto otel = std::make_unique<OpenTelemetry>(config);
+        otel->OnInterval(add_metric);
+        CHECK(collector.pushed_within(FIRST_PUSH));
+    }
+    SECTION("one whose certificate names another host does not")
+    {
+        auto [logger, sink] = CaptureSink::logger();
+        TlsCollector collector(pki.issue("collector", "DNS:collector.test"));
+        auto config = collector.config(pki.ca());
+        config.endpoint = "localhost";
+        auto otel = std::make_unique<OpenTelemetry>(config, logger);
+        otel->OnInterval(add_metric);
+        CHECK(refused(collector, *sink, "SSL server verification failed: hostname mismatch"));
+    }
+}
+
 // The exporter verifies the collector during the handshake, so it ends the handshake before it sends its certificate
 // to a collector it cannot verify.
 TEST_CASE("An OpenTelemetry exporter set up for TLS sends its client certificate only to a collector it verified", "[opentelemetry][tls]")
@@ -643,6 +670,21 @@ TEST_CASE("An OpenTelemetry exporter set up for TLS refuses files it cannot use"
         config.tls_key = exporter.key;
         CHECK_THROWS_WITH(OpenTelemetry(config), ContainsSubstring("both"));
     }
+}
+
+// pktvisord builds its exporter in CoreServer, and exits when that throws.
+TEST_CASE("A CoreServer whose OpenTelemetry exporter cannot use its TLS files does not start", "[opentelemetry][tls]")
+{
+    using Catch::Matchers::ContainsSubstring;
+    TestPki pki;
+    // no plugin is loaded, so none keeps the server the constructor gives the registry
+    CoreRegistry registry;
+    OtelConfig otel;
+    otel.enable = true;
+    otel.endpoint = "127.0.0.1";
+    otel.tls = true;
+    otel.tls_ca = pki.path("missing-ca.pem");
+    CHECK_THROWS_WITH(std::make_unique<CoreServer>(&registry, nullptr, HttpConfig{}, otel, PrometheusConfig{}), ContainsSubstring("missing-ca.pem"));
 }
 
 #ifdef __linux__

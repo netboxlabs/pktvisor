@@ -133,13 +133,13 @@ class OpenTelemetry
         std::string failure;
         auto verify_error = _verify_error.exchange(X509_V_OK);
         if (!result && verify_error != X509_V_OK) {
-            // httplib reports a handshake that refused the certificate as a failed connection
+            // the verify callback ends the handshake on any certificate it refuses, which httplib reports as a failed
+            // connection. Only on Windows, with no CA file, can httplib's own check after the handshake still refuse
+            // one: that comes below as a failed verification, without a reason, as its code is a Windows one.
             failure = fmt::format("{}: {}", httplib::to_string(httplib::Error::SSLServerVerification), X509_verify_cert_error_string(verify_error));
         } else if (!result) {
             failure = httplib::to_string(result.error());
-            if (result.error() == httplib::Error::SSLServerVerification) {
-                failure += fmt::format(": {}", X509_verify_cert_error_string(static_cast<long>(result.ssl_backend_error())));
-            } else if (result.error() == httplib::Error::SSLConnection) {
+            if (result.error() == httplib::Error::SSLConnection) {
                 auto code = static_cast<unsigned long>(result.ssl_backend_error());
                 if (auto reason = ERR_reason_error_string(code)) {
                     failure += fmt::format(": {}", reason);

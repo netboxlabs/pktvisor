@@ -21,6 +21,7 @@ namespace visor::test {
 class CaptureSink : public spdlog::sinks::base_sink<std::mutex>
 {
     std::vector<std::string> _lines;
+    std::vector<spdlog::level::level_enum> _levels;
     std::condition_variable _logged;
 
     size_t count_locked(const std::string &text) const
@@ -32,6 +33,7 @@ protected:
     void sink_it_(const spdlog::details::log_msg &msg) override
     {
         _lines.emplace_back(msg.payload.data(), msg.payload.size());
+        _levels.push_back(msg.level);
         _logged.notify_all();
     }
 
@@ -52,6 +54,17 @@ public:
     {
         std::lock_guard lock(mutex_);
         return count_locked(text);
+    }
+
+    // how many lines logged so far at level hold text
+    size_t count(spdlog::level::level_enum level, const std::string &text)
+    {
+        std::lock_guard lock(mutex_);
+        size_t n = 0;
+        for (size_t i = 0; i < _lines.size(); ++i) {
+            n += _levels[i] == level && _lines[i].find(text) != std::string::npos;
+        }
+        return n;
     }
 
     // a logger that logs to a new sink
