@@ -328,9 +328,10 @@ void fill_cmd_options(std::map<std::string, docopt::value> args, CmdOptions &opt
         options.otel_setup.host = "localhost";
     }
 
+    // an otel_path with no value, such as a template's unset variable, takes the default
     if (args["--otel-path"]) {
         options.otel_setup.path = args["--otel-path"].asString();
-    } else if (config["otel_host"]) {
+    } else if (config["otel_path"] && !config["otel_path"].IsNull()) {
         options.otel_setup.path = config["otel_path"].as<std::string>();
     } else {
         options.otel_setup.path = "/v1/metrics";
