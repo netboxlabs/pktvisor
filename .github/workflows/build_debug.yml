@@ -66,10 +66,21 @@ jobs:
         shell: bash
         run: sudo cmake --build . --target coverage -- -j 4
 
+      # The coverage comment finds a pull request's files (src/...) by the start of each path in
+      # the report, so the report's paths must be relative to the repository, not absolute.
+      # (When it lists any, it also lists the report's first file: the action skips one line too
+      # many of lcov 2's output.)
+      - name: Make coverage paths relative
+        run: sed "s#^SF:${GITHUB_WORKSPACE}/#SF:#" build/coverage.info > build/coverage-relative.info
+
       - name: Codecov
         uses: codecov/codecov-action@57e3a136b779b570ffcdbf80b3bdc90e7fab3de2 #v6.0.0
         with:
-          files: build/coverage.info
+          files: build/coverage-relative.info
+          # Upload this report and nothing else. By default the Codecov CLI also runs gcov on every
+          # .gcno in the build and uploads the result, which counts code the report leaves out.
+          disable_search: true
+          plugins: noop
           name: pktvisor
           verbose: true
 
@@ -77,7 +88,7 @@ jobs:
         if: github.event_name == 'pull_request'
         uses: zgosalvez/github-actions-report-lcov@7d72c57ce4bc101a4a0bf9d726b6c435abde8439 #v7.0.10
         with:
-          coverage-files: build/coverage.info
+          coverage-files: build/coverage-relative.info
           artifact-name: code-coverage-report
           github-token: ${{ secrets.GITHUB_TOKEN }}
           update-comment: true
