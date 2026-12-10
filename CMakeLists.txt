@@ -97,7 +97,12 @@ if(CODE_COVERAGE)
             EXCLUDE
                 "3rd/*"
                 "cmd/*"
-                "libs/*"
+                # PcapPlusPlus's DNS layer, adapted. The other libraries in libs/ are pktvisor's own.
+                "libs/visor_dns/*"
+                # Tests and their helpers
+                "libs/visor_test/*"
+                "*/tests/*"
+                "*/test_*.cpp"
                 "${PROJECT_BINARY_DIR}/*"
                 "/usr/*"
                 "*/c++/*")
