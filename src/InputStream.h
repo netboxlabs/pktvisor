@@ -7,6 +7,7 @@
 #include "AbstractModule.h"
 #include "InputEventProxy.h"
 #include "StreamHandler.h"
+#include "WriterFirstSharedMutex.h"
 #include <fmt/ranges.h>
 
 namespace visor {
@@ -32,8 +33,9 @@ protected:
     typedef std::vector<std::string> ConfigsDefType;
     static constexpr uint8_t HEARTBEAT_INTERVAL = 30; // in seconds
     // held shared while an event is delivered to _event_proxies, and through them to handlers: see
-    // wait_for_events_in_progress
-    mutable std::shared_mutex _input_mutex;
+    // wait_for_events_in_progress. Writer-first, so a busy input cannot keep a policy change out; a thread that
+    // holds it shared must not take it again, such as from inside a delivery.
+    mutable WriterFirstSharedMutex _input_mutex;
     std::vector<std::unique_ptr<InputEventProxy>> _event_proxies;
 
     void validate_configs(const ConfigsDefType &config_defs)

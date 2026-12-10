@@ -449,16 +449,21 @@ void PcapInputStream::process_raw_packet(pcpp::RawPacket *rawPacket)
             static_cast<PcapInputEventProxy *>(proxy.get())->process_udp_packet_cb(packet, _packet_dir_cache, l3, pcpp::hash5Tuple(&packet), timestamp);
         }
     } else if (l4 == pcpp::TCP) {
+        // The rest runs without the lock: reassembling the packet and closing idle connections below deliver the TCP
+        // events, and each delivery takes it itself. The lock was only ever taken shared here, so it never kept another
+        // thread off the reassembly state or the LRU list.
         lock.unlock();
         auto result = _tcp_reassembly.reassemblePacket(packet);
-        lock.lock();
         switch (result) {
         case pcpp::TcpReassembly::Error_PacketDoesNotMatchFlow:
         case pcpp::TcpReassembly::NonTcpPacket:
-        case pcpp::TcpReassembly::NonIpPacket:
+        case pcpp::TcpReassembly::NonIpPacket: {
+            std::shared_lock error_lock(_input_mutex);
             for (auto &proxy : _event_proxies) {
                 static_cast<PcapInputEventProxy *>(proxy.get())->process_pcap_tcp_reassembly_error(packet, _packet_dir_cache, l3, timestamp);
             }
+            break;
+        }
         case pcpp::TcpReassembly::TcpMessageHandled:
         case pcpp::TcpReassembly::OutOfOrderTcpMessageBuffered:
         case pcpp::TcpReassembly::FIN_RSTWithNoData:
@@ -514,10 +519,13 @@ void PcapInputStream::_open_pcap(const std::string &fileName, const std::string 
 
     // setup initial timestamp from first packet to initiate bucketing
     if (reader->getNextPacket(rawPacket)) {
-        std::shared_lock lock(_input_mutex);
-        for (auto &proxy : _event_proxies) {
-            static_cast<PcapInputEventProxy *>(proxy.get())->start_tstamp_cb(rawPacket.getPacketTimeStamp());
+        {
+            std::shared_lock lock(_input_mutex);
+            for (auto &proxy : _event_proxies) {
+                static_cast<PcapInputEventProxy *>(proxy.get())->start_tstamp_cb(rawPacket.getPacketTimeStamp());
+            }
         }
+        // it takes the lock itself
         process_raw_packet(&rawPacket);
     }
 
@@ -533,14 +541,17 @@ void PcapInputStream::_open_pcap(const std::string &fileName, const std::string 
         lastCount++;
         end_tstamp = rawPacket.getPacketTimeStamp();
     }
-    std::shared_lock lock(_input_mutex);
-    for (auto &proxy : _event_proxies) {
-        static_cast<PcapInputEventProxy *>(proxy.get())->end_tstamp_cb(end_tstamp);
+    {
+        std::shared_lock lock(_input_mutex);
+        for (auto &proxy : _event_proxies) {
+            static_cast<PcapInputEventProxy *>(proxy.get())->end_tstamp_cb(end_tstamp);
+        }
     }
     t0->cancel();
     std::cerr << "processed " << packetCount << " packets\n";
 
-    // after all packets have been read - close the connections which are still opened
+    // after all packets have been read - close the connections which are still opened. Without the lock: each close
+    // delivers tcp_connection_end, which takes it.
     _tcp_reassembly.closeAllConnections();
 
     // close the reader and free its memory

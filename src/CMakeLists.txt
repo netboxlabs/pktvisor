@@ -98,6 +98,7 @@ add_executable(unit-tests-visor-core
         tests/test_opentelemetry.cpp
         tests/test_opentelemetry_tls.cpp
         tests/test_otel_tls_settings.cpp
+        tests/test_writer_first_shared_mutex.cpp
         )
 
 target_include_directories(unit-tests-visor-core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

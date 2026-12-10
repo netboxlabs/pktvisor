@@ -24,12 +24,14 @@ set(VISOR_STATIC_PLUGINS ${VISOR_STATIC_PLUGINS} Visor::Input::Pcap PARENT_SCOPE
 add_executable(unit-tests-input-pcap
         tests/test_iface.cpp
         tests/test_mock_traffic.cpp
-        tests/test_parse_pcap.cpp)
+        tests/test_parse_pcap.cpp
+        tests/test_replay_locks.cpp)
 
 find_package(Catch2 REQUIRED)
 
 target_link_libraries(unit-tests-input-pcap
         PRIVATE Visor::Input::Pcap
+        Visor::Lib::Test
         Catch2::Catch2WithMain)
 
 add_test(NAME unit-tests-input-pcap
