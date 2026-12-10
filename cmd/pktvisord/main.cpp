@@ -10,6 +10,7 @@
 #include "CrashpadHandler.h"
 #include "HandlerManager.h"
 #include "InputStreamManager.h"
+#include "OtelTlsSettings.h"
 #include "Policies.h"
 #include "visor_config.h"
 #include <docopt/docopt.h>
@@ -93,14 +94,18 @@ static const char USAGE[] =
       --prom-instance ID                    Optionally set the 'instance' label to given ID
     OpenTelemetry Options
       --otel                                Enable OpenTelemetry OTLP exporter over HTTP(S)
-      --otel-host HOST                      Set OTEL destination IP where the data will be pushed to (default: localhost)
+      --otel-host HOST                      Set OTEL destination host or IP where the data will be pushed to (default: localhost)
       --otel-path PATH                      Set OTEL destination URL path (default: /v1/metrics)
       --otel-port PORT                      Set OTEL destination port number (default: 4318)
       --otel-interval N                     How often, in seconds, the exporter checks for closed windows to push. Each
                                             window is pushed once, so this bounds how late it arrives (1 to 30, default: 5)
-      --otel-tls                            Enable TLS when connecting to OTEL destination
-      --otel-tls-cert FILE                  Use given TLS cert. Required if --otel-tls is enabled.
-      --otel-tls-key FILE                   Use given TLS private key. Required if --otel-tls is enabled.
+      --otel-tls                            Push over TLS. The OTEL destination's certificate must name the host and
+                                            chain to a CA the system trusts, or to one in --otel-tls-ca
+      --otel-tls-ca FILE                    With --otel-tls, verify the OTEL destination against only the CA
+                                            certificates in FILE (PEM)
+      --otel-tls-cert FILE                  With --otel-tls, present this client certificate (PEM) to the OTEL
+                                            destination, with the key in --otel-tls-key
+      --otel-tls-key FILE                   The private key (PEM) of --otel-tls-cert
     Metric Enrichment Options:
       --iana-service-port-registry FILE     IANA Service Name and Transport Protocol Port Number Registry file in CSV format
       --default-service-registry FILE       Default IANA Service Name Port Number Registry CSV file to be loaded if no other is specified
@@ -154,13 +159,11 @@ struct CmdOptions {
 
     struct Opentelemetry {
         bool otel_support{false};
-        bool tls_support{false};
         std::optional<unsigned int> interval;
         std::optional<unsigned int> port;
         std::optional<std::string> host;
         std::optional<std::string> path;
-        std::optional<std::string> tls_cert;
-        std::optional<std::string> tls_key;
+        OtelTlsSettings tls;
     };
     Opentelemetry otel_setup;
 
@@ -315,7 +318,7 @@ void fill_cmd_options(std::map<std::string, docopt::value> args, CmdOptions &opt
     }
 
     options.otel_setup.otel_support = (config["otel"] && config["otel"].as<bool>()) || args["--otel"].asBool();
-    options.otel_setup.tls_support = (config["otel_tls"] && config["otel_tls"].as<bool>()) || args["--otel-tls"].asBool();
+    options.otel_setup.tls.enable = (config["otel_tls"] && config["otel_tls"].as<bool>()) || args["--otel-tls"].asBool();
 
     if (args["--otel-host"]) {
         options.otel_setup.host = args["--otel-host"].asString();
@@ -349,17 +352,12 @@ void fill_cmd_options(std::map<std::string, docopt::value> args, CmdOptions &opt
         options.otel_setup.interval = 5;
     }
 
-    if (args["--otel-tls-cert"]) {
-        options.otel_setup.tls_cert = args["--otel-tls-cert"].asString();
-    } else if (config["otel_tls_cert"]) {
-        options.otel_setup.tls_cert = config["otel_tls_cert"].as<std::string>();
-    }
-
-    if (args["--otel-tls-key"]) {
-        options.otel_setup.tls_key = args["--otel-tls-key"].asString();
-    } else if (config["otel_tls_key"]) {
-        options.otel_setup.tls_key = config["otel_tls_key"].as<std::string>();
-    }
+    auto tls_file = [&args, &config](const char *flag, const char *key) {
+        return otel_tls_file(args[flag] ? std::optional(args[flag].asString()) : std::nullopt, config, key);
+    };
+    options.otel_setup.tls.ca = tls_file("--otel-tls-ca", "otel_tls_ca");
+    options.otel_setup.tls.cert = tls_file("--otel-tls-cert", "otel_tls_cert");
+    options.otel_setup.tls.key = tls_file("--otel-tls-key", "otel_tls_key");
 
     options.module.list = (config["module_list"] && config["module_list"].as<bool>()) || args["--module-list"].asBool();
 
@@ -617,20 +615,14 @@ int main(int argc, char *argv[])
         }
         http_config.key = options.web_server.tls_key.value();
         http_config.cert = options.web_server.tls_cert.value();
-        logger->info("Enabling TLS with cert {} and key {}", http_config.key, http_config.cert);
+        logger->info("Enabling TLS with cert {} and key {}", http_config.cert, http_config.key);
     }
 
     OtelConfig otel_config;
     if (options.otel_setup.otel_support) {
         otel_config.enable = true;
-        if (options.otel_setup.tls_support) {
-            if (!options.otel_setup.tls_key.has_value() || !options.otel_setup.tls_cert.has_value()) {
-                logger->error("you must specify --otel-tls-key and --otel-tls-cert to use --otel-tls");
-                exit(EXIT_FAILURE);
-            }
-            otel_config.tls_key = options.otel_setup.tls_key.value();
-            otel_config.tls_cert = options.otel_setup.tls_cert.value();
-            logger->info("Enabling OTEL TLS with cert {} and key {}", otel_config.tls_key, otel_config.tls_cert);
+        if (!configure_otel_tls(otel_config, options.otel_setup.tls, *logger)) {
+            exit(EXIT_FAILURE);
         }
         otel_config.path = options.otel_setup.path.value();
         otel_config.endpoint = options.otel_setup.host.value();

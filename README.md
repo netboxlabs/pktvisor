@@ -240,6 +240,20 @@ or
     Prometheus Options:
       --prometheus                          Ignored, Prometheus output always enabled (left for backwards compatibility)
       --prom-instance ID                    Optionally set the 'instance' label to given ID
+    OpenTelemetry Options
+      --otel                                Enable OpenTelemetry OTLP exporter over HTTP(S)
+      --otel-host HOST                      Set OTEL destination host or IP where the data will be pushed to (default: localhost)
+      --otel-path PATH                      Set OTEL destination URL path (default: /v1/metrics)
+      --otel-port PORT                      Set OTEL destination port number (default: 4318)
+      --otel-interval N                     How often, in seconds, the exporter checks for closed windows to push. Each
+                                            window is pushed once, so this bounds how late it arrives (1 to 30, default: 5)
+      --otel-tls                            Push over TLS. The OTEL destination's certificate must name the host and
+                                            chain to a CA the system trusts, or to one in --otel-tls-ca
+      --otel-tls-ca FILE                    With --otel-tls, verify the OTEL destination against only the CA
+                                            certificates in FILE (PEM)
+      --otel-tls-cert FILE                  With --otel-tls, present this client certificate (PEM) to the OTEL
+                                            destination, with the key in --otel-tls-key
+      --otel-tls-key FILE                   The private key (PEM) of --otel-tls-cert
     Metric Enrichment Options:
       --iana-service-port-registry FILE     IANA Service Name and Transport Protocol Port Number Registry file in CSV format
       --default-service-registry FILE       Default IANA Service Name Port Number Registry CSV file to be loaded if no other is specified
@@ -587,6 +601,54 @@ To run pktvisor as a sidecar in Kubernetes and scrape it with Prometheus, see
 [centralized_collection/k8s](centralized_collection/k8s).
 
 Also see [getorb.io](https://getorb.io) for information on connecting pktvisor agents to the Orb observability platform.
+
+#### OpenTelemetry (OTLP) Push
+
+With `--otel`, `pktvisord` pushes the metrics of every policy to an OpenTelemetry Collector, or any other OTLP/HTTP
+receiver. It pushes each closed time window once, to `http://localhost:4318/v1/metrics` unless `--otel-host`,
+`--otel-port` or `--otel-path` say otherwise.
+
+```shell
+pktvisord --otel --otel-host collector.example eth0
+```
+
+With `--otel-tls`, it pushes over HTTPS and verifies the collector:
+
+* The collector's certificate must name `--otel-host`, as a DNS name or an IP address, and chain to a CA the system
+  trusts. For a collector whose certificate is self-signed or signed by a private CA, give that CA (PEM) with
+  `--otel-tls-ca`. `pktvisord` then trusts only the CAs in that file.
+* For a collector that asks for a client certificate, give one with `--otel-tls-cert`, and its key with
+  `--otel-tls-key`. `pktvisord` sends it only to a collector it has verified.
+* A CA, certificate or key file that `pktvisord` cannot use stops it at startup, with the file's name. There is no
+  option for a key's passphrase.
+
+```shell
+pktvisord --otel --otel-tls --otel-host collector.example \
+  --otel-tls-ca /etc/pktvisor/collector-ca.pem \
+  --otel-tls-cert /etc/pktvisor/pktvisor.pem --otel-tls-key /etc/pktvisor/pktvisor-key.pem eth0
+```
+
+In a configuration file, the same options go under `visor.config`. Give `otel_path` whenever you give `otel_host`:
+
+```yaml
+version: "1.0"
+
+visor:
+  config:
+    otel: true
+    otel_host: collector.example
+    otel_path: /v1/metrics
+    otel_tls: true
+    otel_tls_ca: /etc/pktvisor/collector-ca.pem
+```
+
+Each wait in a push has a limit: 5 seconds to connect, and for each step of the TLS handshake; 10 seconds for each send,
+and for each wait for the collector's answer or for it to close the TLS connection. A collector that sends a little at a
+time can hold a push longer. A push that fails is not retried, and its window is lost. `pktvisord` logs the first push
+that fails, with the reason, and the first push that succeeds after it.
+
+A connect that times out does not go on to the host's next address. If `--otel-host` is a name whose first address,
+often an IPv6 one, drops packets, every push fails: give `--otel-host` an address that answers.
 
 ### REST API
 
