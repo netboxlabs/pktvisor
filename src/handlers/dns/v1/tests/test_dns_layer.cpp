@@ -4,7 +4,11 @@
 
 #include <catch2/otel_helpers.hpp>
 #include <opentelemetry/proto/metrics/v1/metrics.pb.h>
+#include <functional>
+#include <optional>
 #include <sstream>
+#include <thread>
+#include <utility>
 
 #include "DnsStreamHandler.h"
 #include "GeoDB.h"
@@ -1135,4 +1139,76 @@ TEST_CASE("DNS v1 process_dns_layer(l3,l4,QR) shallow overload", "[dns][unit]")
     CHECK(snapshot("dns_wire_packets_tcp") == t0 + 1);
 
     handler.stop();
+}
+
+namespace {
+
+// Sends an NXDOMAIN response for nonexistent.google.com and then a NOERROR one for play.google.com to a handler that
+// configure sets up on this thread, as the admin API loads a policy, each from a thread of its own, as two captures
+// would. Both have the same flow key and timestamp, so the filter's cache of the parsed packet cannot tell them apart.
+// Returns the handler's NX and NOERROR counts.
+std::pair<uint64_t, uint64_t> count_from_two_capture_threads(const std::function<void(DnsStreamHandler &)> &configure)
+{
+    std::unique_ptr<pcpp::IFileReaderDevice> reader(pcpp::IFileReaderDevice::getReader("tests/fixtures/dns_udp_mixed_rcode.pcap"));
+    REQUIRE(reader->open());
+    std::optional<pcpp::RawPacket> nx, no_error;
+    pcpp::RawPacket raw;
+    while (reader->getNextPacket(raw) && !(nx && no_error)) {
+        pcpp::Packet packet(&raw);
+        auto dns = packet.getLayerOfType<pcpp::DnsLayer>();
+        if (!dns || !dns->getDnsHeader()->queryOrResponse || !dns->getFirstQuery()) {
+            continue;
+        }
+        auto name = dns->getFirstQuery()->getName();
+        if (dns->getDnsHeader()->responseCode == NXDomain && name == "nonexistent.google.com" && !nx) {
+            nx.emplace(raw);
+        } else if (dns->getDnsHeader()->responseCode == NoError && name == "play.google.com" && !no_error) {
+            no_error.emplace(raw);
+        }
+    }
+    reader->close();
+    REQUIRE(nx);
+    REQUIRE(no_error);
+
+    PcapInputStream stream{"pcap-test"};
+    visor::Config c;
+    auto proxy = static_cast<PcapInputEventProxy *>(stream.add_event_proxy(c));
+    c.config_set<uint64_t>("num_periods", 1);
+    DnsStreamHandler dns_handler{"dns-test", proxy, &c};
+    configure(dns_handler);
+    dns_handler.start();
+
+    timespec stamp;
+    std::timespec_get(&stamp, TIME_UTC);
+    auto capture = [&](pcpp::Packet &packet) {
+        std::thread([&] { proxy->process_udp_packet_cb(packet, PacketDirection::fromHost, pcpp::IPv4, 42, stamp); }).join();
+    };
+    pcpp::Packet nx_packet(&*nx);
+    pcpp::Packet no_error_packet(&*no_error);
+    capture(nx_packet);
+    capture(no_error_packet);
+    dns_handler.stop();
+
+    auto counters = dns_handler.metrics()->bucket(0)->counters();
+    return {counters.NX.value(), counters.RNOERROR.value()};
+}
+
+}
+
+TEST_CASE("DNS Filters: only_rcode reads each capture thread's own packet", "[pcap][dns]")
+{
+    auto [nx, no_error] = count_from_two_capture_threads([](DnsStreamHandler &handler) {
+        handler.config_set<uint64_t>("only_rcode", NoError);
+    });
+    CHECK(nx == 0);
+    CHECK(no_error == 1);
+}
+
+TEST_CASE("DNS Filters: only_qname reads each capture thread's own packet", "[pcap][dns]")
+{
+    auto [nx, no_error] = count_from_two_capture_threads([](DnsStreamHandler &handler) {
+        handler.config_set<visor::Configurable::StringList>("only_qname", {"play.google.com"});
+    });
+    CHECK(nx == 0);
+    CHECK(no_error == 1);
 }

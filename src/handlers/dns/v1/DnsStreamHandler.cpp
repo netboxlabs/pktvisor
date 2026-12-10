@@ -499,9 +499,11 @@ inline void DnsStreamHandler::_register_predicate_filter(Filters filter, std::st
 {
     PcapInputEventProxy::UdpPredicate predicate;
     if (filter == Filters::OnlyRCode) {
-        // all DnsStreamHandler race to install this predicate, which is only installed once per thread and called once per udp event
+        // the input installs the first one a handler registers and calls it once per udp event, on the capture's thread
         // it's job is to return the predicate "jump key" to call matching signals
-        static thread_local auto udp_rcode_predicate = [&cache = _cached_dns_layer](pcpp::Packet &payload, PacketDirection, pcpp::ProtocolType, uint32_t flowkey, timespec stamp) -> std::string {
+        predicate = [](pcpp::Packet &payload, PacketDirection, pcpp::ProtocolType, uint32_t flowkey, timespec stamp) -> std::string {
+            // the calling thread's cache, not the thread's that registered it
+            auto &cache = _cached_dns_layer;
             pcpp::UdpLayer *udpLayer = payload.getLayerOfType<pcpp::UdpLayer>();
             assert(udpLayer);
             if (flowkey != cache.flowKey || stamp.tv_sec != cache.timestamp.tv_sec || stamp.tv_nsec != cache.timestamp.tv_nsec) {
@@ -516,9 +518,9 @@ inline void DnsStreamHandler::_register_predicate_filter(Filters filter, std::st
             }
             return std::string(DNS_SCHEMA) + "only_rcode" + std::to_string(dnsLayer->getDnsHeader()->responseCode);
         };
-        predicate = udp_rcode_predicate;
     } else if (filter == Filters::OnlyQName) {
-        static thread_local auto udp_qname_predicate = [&cache = _cached_dns_layer](pcpp::Packet &payload, PacketDirection, pcpp::ProtocolType, uint32_t flowkey, timespec stamp) -> std::string {
+        predicate = [](pcpp::Packet &payload, PacketDirection, pcpp::ProtocolType, uint32_t flowkey, timespec stamp) -> std::string {
+            auto &cache = _cached_dns_layer;
             pcpp::UdpLayer *udpLayer = payload.getLayerOfType<pcpp::UdpLayer>();
             assert(udpLayer);
             if (flowkey != cache.flowKey || stamp.tv_sec != cache.timestamp.tv_sec || stamp.tv_nsec != cache.timestamp.tv_nsec) {
@@ -533,7 +535,6 @@ inline void DnsStreamHandler::_register_predicate_filter(Filters filter, std::st
             }
             return std::string(DNS_SCHEMA) + "only_qname" + dnsLayer->getFirstQuery()->getNameLower();
         };
-        predicate = udp_qname_predicate;
     }
     // if the jump key matches, this callback fires
     auto signal = [filter, this](pcpp::Packet &payload, PacketDirection dir, pcpp::ProtocolType l3, uint32_t flowkey, timespec stamp) {
