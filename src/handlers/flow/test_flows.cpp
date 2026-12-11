@@ -4,11 +4,15 @@
 
 #include <catch2/otel_helpers.hpp>
 #include <opentelemetry/proto/metrics/v1/metrics.pb.h>
+#include <limits>
+#include <optional>
 #include <pcapplusplus/Packet.h>
 #include <pcapplusplus/PcapFileDevice.h>
 #include <pcapplusplus/UdpLayer.h>
+#include <set>
 #include <sstream>
 #include <uv.h>
+#include <variant>
 
 #include "FlowInputStream.h"
 #include "FlowStreamHandler.h"
@@ -16,6 +20,41 @@
 #include "PrometheusSerializer.h"
 
 using namespace visor::handler::flow;
+
+namespace {
+// A NetFlow sample with one flow of 3 packets and 4,500 bytes, in at interface 1 and out at interface 2, that the
+// exporter sent with the given sampling rate (0 when it sent none)
+NFSample netflow_sample(uint32_t sampling_rate)
+{
+    NFSample sample{};
+    sample.version = 9;
+    NFSample::Flows flow{};
+    flow.src_ip = {198, 51, 100, 1};
+    flow.dst_ip = {203, 0, 113, 1};
+    flow.if_index_in = 1;
+    flow.if_index_out = 2;
+    flow.protocol = 17;
+    flow.src_port = 5000;
+    flow.dst_port = 53;
+    flow.flow_packets = 3;
+    flow.flow_octets = 4500;
+    flow.sampling_rate = sampling_rate;
+    sample.flows.push_back(flow);
+    return sample;
+}
+
+// A device_map entry named name, with no interfaces, and the given sample_rate unless it is empty
+std::shared_ptr<visor::Configurable> device_with_sample_rate(const std::string &name, std::optional<std::variant<uint64_t, std::string>> sample_rate)
+{
+    auto device = std::make_shared<visor::Configurable>();
+    device->config_set("name", name);
+    device->config_set<std::shared_ptr<visor::Configurable>>("interfaces", std::make_shared<visor::Configurable>());
+    if (sample_rate.has_value()) {
+        std::visit([&device](auto &&value) { device->config_set("sample_rate", value); }, *sample_rate);
+    }
+    return device;
+}
+}
 
 TEST_CASE("Parse sflow stream", "[sflow][flow]")
 {
@@ -1040,4 +1079,464 @@ TEST_CASE("Parse IPFIX stream with options set", "[netflow][flow]")
     nlohmann::json j;
     flow_handler.metrics()->bucket(0)->to_json(j);
     CHECK(j["devices"]["10.0.0.7"]["records_flows"] == 1);
+}
+
+TEST_CASE("NetFlow counts are scaled by the sampling rate their exporter sent", "[netflow][flow][sampling]")
+{
+    FlowInputStream stream{"netflow-test"};
+    stream.config_set("flow_type", "netflow");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-test", stream_proxy, &c};
+    flow_handler.start();
+    static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", netflow_sample(1000), 0);
+    flow_handler.stop();
+
+    nlohmann::json j;
+    flow_handler.metrics()->bucket(0)->to_json(j);
+    auto device = j["devices"]["192.0.2.1"];
+    CHECK(device["interfaces"]["1"]["in_bytes"] == 4500000);
+    CHECK(device["interfaces"]["1"]["in_packets"] == 3000);
+    CHECK(device["interfaces"]["2"]["out_bytes"] == 4500000);
+    CHECK(device["interfaces"]["2"]["out_packets"] == 3000);
+    REQUIRE(device["top_sampling_rates"].size() == 1);
+    CHECK(device["top_sampling_rates"][0]["name"] == "1000");
+    CHECK(device["top_sampling_rates"][0]["estimate"] == 1);
+    CHECK(device["records_unknown_sampling_rate"] == 0);
+
+    visor::PrometheusSerializer prom;
+    flow_handler.metrics()->bucket(0)->to_prometheus(prom, {});
+    auto text = prom.finalize();
+    CHECK(text.find("flow_top_sampling_rates{device=\"192.0.2.1\",sampling_rate=\"1000\"} 1") != std::string::npos);
+    CHECK(text.find("flow_records_unknown_sampling_rate{device=\"192.0.2.1\"} 0") != std::string::npos);
+
+    opentelemetry::proto::metrics::v1::ScopeMetrics scope;
+    timespec start_ts{}, end_ts{};
+    flow_handler.metrics()->bucket(0)->to_opentelemetry(scope, start_ts, end_ts, {});
+    CHECK(visor::test::otel_gauge_value(scope, "flow_top_sampling_rates") == 1);
+    CHECK(visor::test::otel_gauge_value(scope, "flow_records_unknown_sampling_rate") == 0);
+}
+
+TEST_CASE("a device's sample_rate scales the NetFlow flows its exporter sent no rate for", "[netflow][flow][sampling]")
+{
+    FlowInputStream stream{"netflow-test"};
+    stream.config_set("flow_type", "netflow");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-test", stream_proxy, &c};
+    auto device_map = std::make_shared<visor::Configurable>();
+    device_map->config_set<std::shared_ptr<visor::Configurable>>("192.0.2.1", device_with_sample_rate("router-a", uint64_t{100}));
+    flow_handler.config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
+    bool enrichment{true};
+    std::string device_name;
+    SECTION("with enrichment")
+    {
+        device_name = "router-a";
+    }
+    SECTION("without enrichment, which only names devices and interfaces")
+    {
+        enrichment = false;
+        device_name = "192.0.2.1";
+    }
+    flow_handler.config_set<bool>("enrichment", enrichment);
+    flow_handler.start();
+    // the device's rate applies to the first, and the rate the exporter sent wins for the second
+    static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", netflow_sample(0), 0);
+    static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", netflow_sample(1000), 0);
+    flow_handler.stop();
+
+    nlohmann::json j;
+    flow_handler.metrics()->bucket(0)->to_json(j);
+    auto device = j["devices"][device_name];
+    CHECK(device["interfaces"]["1"]["in_bytes"] == 4500 * 100 + 4500 * 1000);
+    CHECK(device["interfaces"]["1"]["in_packets"] == 3 * 100 + 3 * 1000);
+    CHECK(device["records_unknown_sampling_rate"] == 0);
+    REQUIRE(device["top_sampling_rates"].size() == 2);
+    std::set<std::string> rates;
+    for (const auto &rate : device["top_sampling_rates"]) {
+        CHECK(rate["estimate"] == 1);
+        rates.insert(rate["name"].get<std::string>());
+    }
+    CHECK(rates == std::set<std::string>{"100", "1000"});
+}
+
+TEST_CASE("NetFlow flows with no known sampling rate are counted as sent", "[netflow][flow][sampling]")
+{
+    FlowInputStream stream{"netflow-test"};
+    stream.config_set("flow_type", "netflow");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-test", stream_proxy, &c};
+    flow_handler.start();
+    static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", netflow_sample(0), 0);
+    flow_handler.stop();
+
+    nlohmann::json j;
+    flow_handler.metrics()->bucket(0)->to_json(j);
+    auto device = j["devices"]["192.0.2.1"];
+    CHECK(device["interfaces"]["1"]["in_bytes"] == 4500);
+    CHECK(device["interfaces"]["1"]["in_packets"] == 3);
+    CHECK(device["records_unknown_sampling_rate"] == 1);
+    CHECK(device["top_sampling_rates"].empty());
+}
+
+TEST_CASE("NetFlow counts are not scaled when sample_rate_scaling is false", "[netflow][flow][sampling]")
+{
+    FlowInputStream stream{"netflow-test"};
+    stream.config_set("flow_type", "netflow");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-test", stream_proxy, &c};
+    auto device_map = std::make_shared<visor::Configurable>();
+    device_map->config_set<std::shared_ptr<visor::Configurable>>("192.0.2.1", device_with_sample_rate("router-a", uint64_t{100}));
+    flow_handler.config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
+    flow_handler.config_set<bool>("sample_rate_scaling", false);
+    flow_handler.start();
+    static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", netflow_sample(0), 0);
+    static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", netflow_sample(1000), 0);
+    flow_handler.stop();
+
+    nlohmann::json j;
+    flow_handler.metrics()->bucket(0)->to_json(j);
+    auto device = j["devices"]["router-a"];
+    CHECK(device["interfaces"]["1"]["in_bytes"] == 4500 * 2);
+    CHECK(device["interfaces"]["1"]["in_packets"] == 3 * 2);
+    // the rates are still reported, so the numbers can be read for what they are
+    CHECK(device["top_sampling_rates"].size() == 2);
+    CHECK(device["records_unknown_sampling_rate"] == 0);
+}
+
+TEST_CASE("a device_map sample_rate must be a whole number from 1 to 4294967295", "[netflow][flow][sampling][config]")
+{
+    FlowInputStream stream{"netflow-test"};
+    stream.config_set("flow_type", "netflow");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-test", stream_proxy, &c};
+    std::variant<uint64_t, std::string> sample_rate;
+    SECTION("0")
+    {
+        sample_rate = uint64_t{0};
+    }
+    SECTION("too large for 32 bits")
+    {
+        sample_rate = uint64_t{0x100000000};
+    }
+    SECTION("not a number")
+    {
+        sample_rate = std::string{"1:1000"};
+    }
+    auto device_map = std::make_shared<visor::Configurable>();
+    device_map->config_set<std::shared_ptr<visor::Configurable>>("192.0.2.1", device_with_sample_rate("router-a", sample_rate));
+    flow_handler.config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
+    REQUIRE_THROWS_WITH(flow_handler.start(), "FlowHandler: 'device_map' config with device IP 192.0.2.1 has an invalid 'sample_rate': it must be a whole number from 1 to 4294967295");
+}
+
+TEST_CASE("sFlow flows report the sampling rate each sample carried", "[sflow][flow][sampling]")
+{
+    FlowInputStream stream{"sflow-test"};
+    stream.config_set("flow_type", "sflow");
+    stream.config_set("pcap_file", "tests/fixtures/ecmp.pcap");
+
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-test", stream_proxy, &c};
+    flow_handler.start();
+    stream.start();
+    stream.stop();
+    flow_handler.stop();
+
+    nlohmann::json j;
+    flow_handler.metrics()->bucket(0)->to_json(j);
+    auto device = j["devices"]["192.168.0.13"];
+    // the capture samples 1 in 20,000: "Parse sflow stream" and "Parse sflow stream without sampling" differ by that
+    REQUIRE(device["top_sampling_rates"].size() == 1);
+    CHECK(device["top_sampling_rates"][0]["name"] == "20000");
+    CHECK(device["top_sampling_rates"][0]["estimate"] == device["records_flows"]);
+    CHECK(device["records_unknown_sampling_rate"] == 0);
+}
+
+TEST_CASE("merged flow buckets add up their sampling rates and their records with no known rate", "[netflow][flow][sampling]")
+{
+    auto run = [](const std::string &name, std::shared_ptr<FlowInputStream> &stream, std::shared_ptr<visor::Config> &c, std::shared_ptr<FlowStreamHandler> &handler) {
+        stream = std::make_shared<FlowInputStream>(name + "-stream");
+        stream->config_set("flow_type", "netflow");
+        c = std::make_shared<visor::Config>();
+        c->config_set<uint64_t>("num_periods", 1);
+        auto proxy = stream->add_event_proxy(*c);
+        handler = std::make_shared<FlowStreamHandler>(name, proxy, c.get());
+        handler->start();
+        static_cast<FlowInputEventProxy *>(proxy)->netflow_cb("192.0.2.1", netflow_sample(1000), 0);
+        static_cast<FlowInputEventProxy *>(proxy)->netflow_cb("192.0.2.1", netflow_sample(0), 0);
+        handler->stop();
+    };
+    std::shared_ptr<FlowInputStream> s1, s2;
+    std::shared_ptr<visor::Config> c1, c2;
+    std::shared_ptr<FlowStreamHandler> h1, h2;
+    run("flow-sampling-merge-a", s1, c1, h1);
+    run("flow-sampling-merge-b", s2, c2, h2);
+
+    auto *target = const_cast<FlowMetricsBucket *>(h1->metrics()->bucket(0));
+    REQUIRE_NOTHROW(target->specialized_merge(*h2->metrics()->bucket(0), visor::Metric::Aggregate::DEFAULT));
+
+    nlohmann::json j;
+    target->to_json(j);
+    auto device = j["devices"]["192.0.2.1"];
+    REQUIRE(device["top_sampling_rates"].size() == 1);
+    CHECK(device["top_sampling_rates"][0]["name"] == "1000");
+    CHECK(device["top_sampling_rates"][0]["estimate"] == 2);
+    CHECK(device["records_unknown_sampling_rate"] == 2);
+}
+
+TEST_CASE("scaled NetFlow counts can pass 32 bits", "[netflow][flow][sampling]")
+{
+    FlowInputStream stream{"netflow-test"};
+    stream.config_set("flow_type", "netflow");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-test", stream_proxy, &c};
+    flow_handler.start();
+    auto sample = netflow_sample(1000);
+    sample.flows[0].flow_packets = 5000000;
+    static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", sample, 0);
+    flow_handler.stop();
+
+    nlohmann::json j;
+    flow_handler.metrics()->bucket(0)->to_json(j);
+    CHECK(j["devices"]["192.0.2.1"]["interfaces"]["1"]["in_packets"] == 5000000000);
+}
+
+TEST_CASE("a device's sample_rate_override replaces the rate its exporter sent", "[netflow][flow][sampling]")
+{
+    FlowInputStream stream{"netflow-test"};
+    stream.config_set("flow_type", "netflow");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-test", stream_proxy, &c};
+    auto device = device_with_sample_rate("router-a", uint64_t{100});
+    device->config_set("sample_rate_override", true);
+    auto device_map = std::make_shared<visor::Configurable>();
+    device_map->config_set<std::shared_ptr<visor::Configurable>>("192.0.2.1", device);
+    flow_handler.config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
+    flow_handler.start();
+    static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", netflow_sample(1000), 0);
+    static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", netflow_sample(0), 0);
+    flow_handler.stop();
+
+    nlohmann::json j;
+    flow_handler.metrics()->bucket(0)->to_json(j);
+    auto device_json = j["devices"]["router-a"];
+    CHECK(device_json["interfaces"]["1"]["in_bytes"] == 4500 * 100 * 2);
+    CHECK(device_json["interfaces"]["1"]["in_packets"] == 3 * 100 * 2);
+    REQUIRE(device_json["top_sampling_rates"].size() == 1);
+    CHECK(device_json["top_sampling_rates"][0]["name"] == "100");
+    CHECK(device_json["top_sampling_rates"][0]["estimate"] == 2);
+    CHECK(device_json["records_unknown_sampling_rate"] == 0);
+}
+
+TEST_CASE("a device_map sample_rate_override must be true or false, and true needs a sample_rate", "[netflow][flow][sampling][config]")
+{
+    FlowInputStream stream{"netflow-test"};
+    stream.config_set("flow_type", "netflow");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-test", stream_proxy, &c};
+    auto device_map = std::make_shared<visor::Configurable>();
+    SECTION("true without a sample_rate")
+    {
+        auto device = device_with_sample_rate("router-a", std::nullopt);
+        device->config_set("sample_rate_override", true);
+        device_map->config_set<std::shared_ptr<visor::Configurable>>("192.0.2.1", device);
+        flow_handler.config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
+        REQUIRE_THROWS_WITH(flow_handler.start(), "FlowHandler: 'device_map' config with device IP 192.0.2.1 has 'sample_rate_override' but no 'sample_rate'");
+    }
+    SECTION("not true or false")
+    {
+        auto device = device_with_sample_rate("router-a", uint64_t{100});
+        device->config_set("sample_rate_override", std::string{"yes"});
+        device_map->config_set<std::shared_ptr<visor::Configurable>>("192.0.2.1", device);
+        flow_handler.config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
+        REQUIRE_THROWS_WITH(flow_handler.start(), "FlowHandler: 'device_map' config with device IP 192.0.2.1 has an invalid 'sample_rate_override': it must be true or false");
+    }
+    SECTION("false without a sample_rate is accepted")
+    {
+        auto device = device_with_sample_rate("router-a", std::nullopt);
+        device->config_set("sample_rate_override", false);
+        device_map->config_set<std::shared_ptr<visor::Configurable>>("192.0.2.1", device);
+        flow_handler.config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
+        REQUIRE_NOTHROW(flow_handler.start());
+        flow_handler.stop();
+    }
+}
+
+TEST_CASE("a device_map sample_rate of 1 or 4294967295 is accepted", "[netflow][flow][sampling][config]")
+{
+    FlowInputStream stream{"netflow-test"};
+    stream.config_set("flow_type", "netflow");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-test", stream_proxy, &c};
+    uint64_t rate{0};
+    SECTION("1")
+    {
+        rate = 1;
+    }
+    SECTION("4294967295")
+    {
+        rate = 4294967295;
+    }
+    auto device_map = std::make_shared<visor::Configurable>();
+    device_map->config_set<std::shared_ptr<visor::Configurable>>("192.0.2.1", device_with_sample_rate("router-a", rate));
+    flow_handler.config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
+    flow_handler.start();
+    static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", netflow_sample(0), 0);
+    flow_handler.stop();
+
+    nlohmann::json j;
+    flow_handler.metrics()->bucket(0)->to_json(j);
+    auto device = j["devices"]["router-a"];
+    CHECK(device["interfaces"]["1"]["in_packets"] == 3 * rate);
+    REQUIRE(device["top_sampling_rates"].size() == 1);
+    CHECK(device["top_sampling_rates"][0]["name"] == std::to_string(rate));
+}
+
+TEST_CASE("a device_map key in IPv4-mapped form gives its sample_rate to the IPv4 device", "[netflow][flow][sampling]")
+{
+    FlowInputStream stream{"netflow-test"};
+    stream.config_set("flow_type", "netflow");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-test", stream_proxy, &c};
+    auto device_map = std::make_shared<visor::Configurable>();
+    device_map->config_set<std::shared_ptr<visor::Configurable>>("::ffff:192.0.2.1", device_with_sample_rate("router-a", uint64_t{100}));
+    flow_handler.config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
+    flow_handler.start();
+    static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", netflow_sample(0), 0);
+    flow_handler.stop();
+
+    nlohmann::json j;
+    flow_handler.metrics()->bucket(0)->to_json(j);
+    CHECK(j["devices"]["router-a"]["interfaces"]["1"]["in_bytes"] == 4500 * 100);
+}
+
+TEST_CASE("two IPv4-mapped spellings of one device give it the name and sample_rate of the same entry", "[netflow][flow][sampling]")
+{
+    FlowInputStream stream{"netflow-test"};
+    stream.config_set("flow_type", "netflow");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-test", stream_proxy, &c};
+    // which spelling wins depends on the order of device_map's keys, which is not defined: the two sections put the
+    // rate on each spelling in turn, so one of them has the entry with no rate win
+    auto device_map = std::make_shared<visor::Configurable>();
+    SECTION("the rate on the first spelling")
+    {
+        device_map->config_set<std::shared_ptr<visor::Configurable>>("::ffff:192.0.2.1", device_with_sample_rate("router-with-rate", uint64_t{100}));
+        device_map->config_set<std::shared_ptr<visor::Configurable>>("::ffff:c000:201", device_with_sample_rate("router-without-rate", std::nullopt));
+    }
+    SECTION("the rate on the second spelling")
+    {
+        device_map->config_set<std::shared_ptr<visor::Configurable>>("::ffff:192.0.2.1", device_with_sample_rate("router-without-rate", std::nullopt));
+        device_map->config_set<std::shared_ptr<visor::Configurable>>("::ffff:c000:201", device_with_sample_rate("router-with-rate", uint64_t{100}));
+    }
+    flow_handler.config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
+    flow_handler.start();
+    static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", netflow_sample(0), 0);
+    flow_handler.stop();
+
+    nlohmann::json j;
+    flow_handler.metrics()->bucket(0)->to_json(j);
+    REQUIRE(j["devices"].size() == 1);
+    if (j["devices"].contains("router-with-rate")) {
+        CHECK(j["devices"]["router-with-rate"]["interfaces"]["1"]["in_bytes"] == 4500 * 100);
+    } else {
+        REQUIRE(j["devices"].contains("router-without-rate"));
+        CHECK(j["devices"]["router-without-rate"]["interfaces"]["1"]["in_bytes"] == 4500);
+        CHECK(j["devices"]["router-without-rate"]["records_unknown_sampling_rate"] == 1);
+    }
+}
+
+TEST_CASE("scaled NetFlow counts stop at the largest 64-bit count", "[netflow][flow][sampling]")
+{
+    FlowInputStream stream{"netflow-test"};
+    stream.config_set("flow_type", "netflow");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-test", stream_proxy, &c};
+    flow_handler.start();
+    auto sample = netflow_sample(1000);
+    sample.flows[0].flow_packets = uint64_t{1} << 60;
+    sample.flows[0].flow_octets = uint64_t{1} << 60;
+    static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", sample, 0);
+    flow_handler.stop();
+
+    nlohmann::json j;
+    flow_handler.metrics()->bucket(0)->to_json(j);
+    auto interface = j["devices"]["192.0.2.1"]["interfaces"]["1"];
+    CHECK(interface["in_packets"] == std::numeric_limits<uint64_t>::max());
+    CHECK(interface["in_bytes"] == std::numeric_limits<uint64_t>::max());
+}
+
+TEST_CASE("NetFlow counts are scaled with the counters group disabled", "[netflow][flow][sampling]")
+{
+    FlowInputStream stream{"netflow-test"};
+    stream.config_set("flow_type", "netflow");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-test", stream_proxy, &c};
+    auto device_map = std::make_shared<visor::Configurable>();
+    device_map->config_set<std::shared_ptr<visor::Configurable>>("192.0.2.1", device_with_sample_rate("router-a", uint64_t{100}));
+    flow_handler.config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
+    flow_handler.config_set<visor::Configurable::StringList>("enable", visor::Configurable::StringList({"top_interfaces"}));
+    flow_handler.config_set<visor::Configurable::StringList>("disable", visor::Configurable::StringList({"counters"}));
+    flow_handler.start();
+    static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", netflow_sample(0), 0);
+    flow_handler.stop();
+
+    nlohmann::json j;
+    flow_handler.metrics()->bucket(0)->to_json(j);
+    auto device = j["devices"]["router-a"];
+    REQUIRE(device["top_in_interfaces_bytes"].size() == 1);
+    CHECK(device["top_in_interfaces_bytes"][0]["estimate"] == 4500 * 100);
+    CHECK_FALSE(device.contains("top_sampling_rates"));
+    CHECK_FALSE(device.contains("records_unknown_sampling_rate"));
+}
+
+TEST_CASE("topn_percentile_threshold does not hide sampling rates", "[netflow][flow][sampling]")
+{
+    FlowInputStream stream{"netflow-test"};
+    stream.config_set("flow_type", "netflow");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    c.config_set<uint64_t>("topn_percentile_threshold", 90);
+    FlowStreamHandler flow_handler{"flow-test", stream_proxy, &c};
+    flow_handler.start();
+    for (int i = 0; i < 9; i++) {
+        static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", netflow_sample(1000), 0);
+    }
+    static_cast<FlowInputEventProxy *>(stream_proxy)->netflow_cb("192.0.2.1", netflow_sample(100), 0);
+    flow_handler.stop();
+
+    nlohmann::json j;
+    flow_handler.metrics()->bucket(0)->to_json(j);
+    std::set<std::string> rates;
+    for (const auto &rate : j["devices"]["192.0.2.1"]["top_sampling_rates"]) {
+        rates.insert(rate["name"].get<std::string>());
+    }
+    CHECK(rates == std::set<std::string>{"100", "1000"});
 }

@@ -5,7 +5,11 @@
 #pragma once
 
 #include "EndianPortable.h"
+#include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <netflow.h>
+#include <optional>
 #include <robin_hood.h>
 #include <string>
 #include <vector>
@@ -58,12 +62,15 @@ struct NFSample {
         bool is_ipv6 = false;
         std::array<uint8_t, 16> src_ip{}, dst_ip{}, nexthop_ip{};
         uint16_t if_index_in{0}, if_index_out{0};
-        uint32_t flow_packets{0}, flow_octets{0};
+        uint64_t flow_packets{0}, flow_octets{0};
         uint32_t flow_start{0}, flow_finish{0};
         uint16_t src_port{0}, dst_port{0};
         uint8_t protocol{0}, tos{0}, tcp_flags{0};
         uint16_t src_as{0}, dst_as{0};
         uint8_t src_mask{0}, dst_mask{0};
+        /* The exporter sampled 1 packet in this many for this flow, as the NetFlow v5 header or the record's own
+         * fields say. 0 when it sent no rate */
+        uint32_t sampling_rate{0};
     };
     std::vector<Flows> flows;
 };
@@ -193,6 +200,8 @@ static bool process_netflow_v5(NFSample *sample)
     sample->time_sec = be32toh(nf5_hdr->time_sec);
     sample->time_nanosec = be32toh(nf5_hdr->time_nanosec);
     sample->flow_sequence = be32toh(nf5_hdr->flow_sequence);
+    /* the interval, without the 2 bits of sampling mode in front of it. 0 when the exporter sent none */
+    uint32_t sampling_rate = be16toh(nf5_hdr->sampling_interval) & 0x3fff;
 
     for (uint16_t flow = 0; flow < sample->nflows; flow++) {
         offset = NF5_PACKET_SIZE(flow);
@@ -218,6 +227,7 @@ static bool process_netflow_v5(NFSample *sample)
         flow_sample.flow_octets = be32toh(nf5_flow->flow_octets);
         flow_sample.flow_packets = be32toh(nf5_flow->flow_packets);
 
+        flow_sample.sampling_rate = sampling_rate;
         flow_sample.src_as = be16toh(nf5_flow->src_as);
         flow_sample.dst_as = be16toh(nf5_flow->dest_as);
         flow_sample.src_mask = nf5_flow->src_mask;
@@ -313,6 +323,37 @@ static inline void be_copy(uint8_t *data, uint8_t *target, uint32_t target_lengt
         }
     } else {
         memcpy(target + (target_length - rec_length), data, rec_length);
+    }
+}
+
+/* An unsigned integer of 1 to 8 bytes in network byte order. NetFlow v9 and IPFIX (RFC 7011 section 6.2) send counts
+ * and intervals in fewer bytes than their type has. Other lengths give no value */
+static inline std::optional<uint64_t> nf_be_uint(const uint8_t *data, uint32_t length)
+{
+    if (length < 1 || length > sizeof(uint64_t)) {
+        return std::nullopt;
+    }
+    uint64_t value{0};
+    for (uint32_t i = 0; i < length; i++) {
+        value = (value << 8) | data[i];
+    }
+    return value;
+}
+
+/* A byte or packet count. A count sent twice in a record takes its last value */
+static inline void nf_count_field(uint64_t *target, const uint8_t *data, uint32_t length)
+{
+    if (auto value = nf_be_uint(data, length)) {
+        *target = *value;
+    }
+}
+
+/* A sampling interval: 1 packet in this many. 0, and a value a 32-bit rate cannot hold, leave the target as it was */
+static inline void nf_sampling_field(uint32_t *target, const uint8_t *data, uint32_t length)
+{
+    auto value = nf_be_uint(data, length);
+    if (value && *value > 0 && *value <= UINT32_MAX) {
+        *target = static_cast<uint32_t>(*value);
     }
 }
 
@@ -518,8 +559,16 @@ static void nf9_rec_to_flow(NFSample::Flows *flow, struct peer_nf9_record *rec, 
         *(target) = be32toh(*target);                                                \
         break
 
-        V9_FIELD_32(NF9_IN_BYTES, &flow->flow_octets, sizeof(flow->flow_octets));
-        V9_FIELD_32(NF9_IN_PACKETS, &flow->flow_packets, sizeof(flow->flow_octets));
+    case NF9_IN_BYTES:
+        nf_count_field(&flow->flow_octets, data, rec->len);
+        break;
+    case NF9_IN_PACKETS:
+        nf_count_field(&flow->flow_packets, data, rec->len);
+        break;
+    case NF9_SAMPLING_INTERVAL:
+    case NF9_FLOW_SAMPLER_RANDOM_INTERVAL:
+        nf_sampling_field(&flow->sampling_rate, data, rec->len);
+        break;
         V9_FIELD(NF9_IN_PROTOCOL, &flow->protocol, sizeof(flow->protocol));
         V9_FIELD(NF9_SRC_TOS, &flow->tos, sizeof(flow->tos));
         V9_FIELD(NF9_TCP_FLAGS, &flow->tcp_flags, sizeof(flow->tcp_flags));
@@ -753,8 +802,60 @@ static bool process_netflow_v9(NFSample *sample)
  * value (RFC 7011 section 7) */
 static constexpr uint32_t NF10_VARIABLE_LENGTH = 0xFFFF;
 
+/* The sampling fields of one IPFIX record, gathered as the record is read and combined into a rate after it */
+struct NF10RecordSampling {
+    /* samplingInterval or samplerRandomInterval: 1 packet in this many */
+    uint32_t interval{0};
+    /* samplingPacketInterval packets taken, then samplingPacketSpace packets skipped. No rate without both */
+    uint32_t packet_interval{0};
+    std::optional<uint32_t> packet_space;
+    /* samplingProbability, from 0 (excluded) to 1, and never so small that its rate passes 32 bits */
+    double probability{0};
+
+    /* 1 packet in how many were sampled; 0 when the fields give no rate a 32-bit count can hold. Each source is tried
+     * in turn: one that gives no rate does not hide the next */
+    uint32_t rate() const
+    {
+        if (interval > 0) {
+            return interval;
+        }
+        if (packet_interval > 0 && packet_space.has_value()) {
+            double rate = std::round((static_cast<double>(packet_interval) + *packet_space) / packet_interval);
+            if (rate <= static_cast<double>(UINT32_MAX)) {
+                return static_cast<uint32_t>(rate);
+            }
+        }
+        if (probability > 0) {
+            return static_cast<uint32_t>(std::round(1 / probability));
+        }
+        return 0;
+    }
+};
+
+/* An IEEE 754 float64, or a float32 as RFC 7011 section 6.2 allows, in network byte order */
+static inline double nf10_float(const uint8_t *data, uint32_t length)
+{
+    if (length == sizeof(uint64_t)) {
+        uint64_t bits;
+        memcpy(&bits, data, sizeof(bits));
+        bits = be64toh(bits);
+        double value;
+        memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+    if (length == sizeof(uint32_t)) {
+        uint32_t bits;
+        memcpy(&bits, data, sizeof(bits));
+        bits = be32toh(bits);
+        float value;
+        memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+    return 0;
+}
+
 /* length is the length of this field in this record: a variable-length field's own, not NF10_VARIABLE_LENGTH */
-static void nf10_rec_to_flow(NFSample::Flows *flow, uint32_t type, uint32_t length, uint8_t *data)
+static void nf10_rec_to_flow(NFSample::Flows *flow, NF10RecordSampling *sampling, uint32_t type, uint32_t length, uint8_t *data)
 {
     /* XXX: use a table-based interpreter */
     switch (type) {
@@ -774,8 +875,25 @@ static void nf10_rec_to_flow(NFSample::Flows *flow, uint32_t type, uint32_t leng
         *(target) = be32toh(*target);                                              \
         break
 
-        V10_FIELD_32(NF10_IN_BYTES, &flow->flow_octets, sizeof(flow->flow_octets));
-        V10_FIELD_32(NF10_IN_PACKETS, &flow->flow_packets, sizeof(flow->flow_octets));
+    case NF10_IN_BYTES:
+        nf_count_field(&flow->flow_octets, data, length);
+        break;
+    case NF10_IN_PACKETS:
+        nf_count_field(&flow->flow_packets, data, length);
+        break;
+    case NF10_SAMPLING_INTERVAL:
+    case NF10_SAMPLER_RANDOM_INTERVAL:
+        nf_sampling_field(&sampling->interval, data, length);
+        break;
+    case NF10_SAMPLING_PACKET_INTERVAL:
+        nf_sampling_field(&sampling->packet_interval, data, length);
+        break;
+    case NF10_SAMPLING_PACKET_SPACE:
+        /* 0 is a space too: every packet sampled */
+        if (auto value = nf_be_uint(data, length); value && *value <= UINT32_MAX) {
+            sampling->packet_space = static_cast<uint32_t>(*value);
+        }
+        break;
         V10_FIELD(NF10_IN_PROTOCOL, &flow->protocol, sizeof(flow->protocol));
         V10_FIELD(NF10_SRC_TOS, &flow->tos, sizeof(flow->tos));
         V10_FIELD(NF10_TCP_FLAGS, &flow->tcp_flags, sizeof(flow->tcp_flags));
@@ -801,6 +919,11 @@ static void nf10_rec_to_flow(NFSample::Flows *flow, uint32_t type, uint32_t leng
     case NF10_IP_PROTOCOL_VERSION:
         if (length > 0 && *data == 6) {
             flow->is_ipv6 = true;
+        }
+        break;
+    case NF10_SAMPLING_PROBABILITY:
+        if (double probability = nf10_float(data, length); probability > 0 && probability <= 1 && std::round(1 / probability) <= static_cast<double>(UINT32_MAX)) {
+            sampling->probability = probability;
         }
         break;
 #undef V10_FIELD_32
@@ -847,6 +970,7 @@ static bool process_netflow_v10_data(std::vector<NFSample::Flows> *flows, uint8_
             return false;
         }
         NFSample::Flows flow = {};
+        NF10RecordSampling sampling;
         for (const auto &rec : nf10_template.records) {
             uint32_t length = rec.len;
             if (length == NF10_VARIABLE_LENGTH) {
@@ -866,9 +990,10 @@ static bool process_netflow_v10_data(std::vector<NFSample::Flows> *flows, uint8_
             if (len - offset < length) {
                 return false;
             }
-            nf10_rec_to_flow(&flow, rec.type, length, pkt + offset);
+            nf10_rec_to_flow(&flow, &sampling, rec.type, length, pkt + offset);
             offset += length;
         }
+        flow.sampling_rate = sampling.rate();
         flows->push_back(flow);
         ++num_flows;
     }
