@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <pcapplusplus/IPv4Layer.h>
@@ -90,17 +91,55 @@ const char *not_dual_stack()
 }
 
 constexpr uint16_t OCTET_DELTA_COUNT = 1;
+constexpr uint16_t PACKET_DELTA_COUNT = 2;
 constexpr uint16_t PROTOCOL_IDENTIFIER = 4;
 constexpr uint16_t SOURCE_TRANSPORT_PORT = 7;
 constexpr uint16_t SOURCE_IPV4_ADDRESS = 8;
+constexpr uint16_t SAMPLING_INTERVAL = 34;
+constexpr uint16_t SAMPLER_RANDOM_INTERVAL = 50;
 constexpr uint16_t IP_VERSION = 60;
+constexpr uint16_t SAMPLING_PACKET_INTERVAL = 305;
+constexpr uint16_t SAMPLING_PACKET_SPACE = 306;
+constexpr uint16_t SAMPLING_PROBABILITY = 311;
 constexpr uint16_t DATA_LINK_FRAME_SECTION = 315;
 constexpr uint16_t VARIABLE_LENGTH = 0xffff;
 
+// Appends value in network byte order, in its last size bytes
+void append_be(std::vector<uint8_t> &bytes, uint64_t value, size_t size)
+{
+    for (size_t i = size; i > 0; --i) {
+        bytes.push_back(static_cast<uint8_t>(value >> (8 * (i - 1))));
+    }
+}
+
 void append_16(std::vector<uint8_t> &bytes, size_t value)
 {
-    bytes.push_back(static_cast<uint8_t>(value >> 8));
-    bytes.push_back(static_cast<uint8_t>(value));
+    append_be(bytes, value, 2);
+}
+
+void append_32(std::vector<uint8_t> &bytes, uint64_t value)
+{
+    append_be(bytes, value, 4);
+}
+
+void append_64(std::vector<uint8_t> &bytes, uint64_t value)
+{
+    append_be(bytes, value, 8);
+}
+
+// IEEE 754 in network byte order, as IPFIX sends float64 and float32 elements
+void append_double(std::vector<uint8_t> &bytes, double value)
+{
+    uint64_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    append_64(bytes, bits);
+}
+
+void append_float(std::vector<uint8_t> &bytes, float value)
+{
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    append_32(bytes, bits);
 }
 
 // Copies bytes to the end of memory that is followed by a page no one may read, so that reading past the end of them
@@ -201,6 +240,28 @@ Bytes netflow_v9_message(uint16_t records, const Bytes &flowsets)
     append_16(message, records);
     message.insert(message.end(), {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1});
     message.insert(message.end(), flowsets.begin(), flowsets.end());
+    return message;
+}
+
+// A NetFlow v5 datagram with the given sampling field in its header, then the given number of flows, each of 3 packets
+// and 100 bytes from 192.0.2.1
+Bytes netflow_v5_message(uint16_t sampling, size_t flows)
+{
+    Bytes message{0, 5};
+    append_16(message, flows);
+    // uptime, seconds, nanoseconds, flow sequence, engine type and engine id
+    message.resize(22, 0);
+    append_16(message, sampling);
+    for (size_t i = 0; i < flows; ++i) {
+        Bytes flow{192, 0, 2, 1};
+        // destination, next hop, input and output interfaces
+        flow.resize(16, 0);
+        append_32(flow, 3);
+        append_32(flow, 100);
+        // first and last switched, ports, padding, TCP flags, protocol, ToS, ASes, masks and padding
+        flow.resize(48, 0);
+        message.insert(message.end(), flow.begin(), flow.end());
+    }
     return message;
 }
 
@@ -838,4 +899,359 @@ TEST_CASE("a flow input replaying a capture counts each datagram it refuses in p
     nlohmann::json j;
     stream.info_json(j);
     CHECK(j["flow"]["packet_errors"] == datagrams);
+}
+
+TEST_CASE("a NetFlow v5 datagram's sampling interval is the sampling rate of each of its flows", "[flow][netflow][sampling]")
+{
+    // the field's top 2 bits are the sampling mode, and the other 14 the interval
+    uint16_t field{0};
+    uint32_t rate{0};
+    SECTION("1 in 1000, deterministic")
+    {
+        field = 0x4000 | 1000;
+        rate = 1000;
+    }
+    SECTION("1 in 16383, random, the largest interval the field holds")
+    {
+        field = 0x8000 | 0x3fff;
+        rate = 16383;
+    }
+    SECTION("an interval sent without a mode")
+    {
+        field = 100;
+        rate = 100;
+    }
+    SECTION("no interval: the rate is unknown")
+    {
+        field = 0x4000;
+        rate = 0;
+    }
+    NFSample sample;
+    REQUIRE(decode_datagram(netflow_v5_message(field, 2), "netflow-v5-sampling", sample));
+    REQUIRE(sample.flows.size() == 2);
+    for (const auto &flow : sample.flows) {
+        CHECK(flow.sampling_rate == rate);
+        CHECK(flow.flow_packets == 3);
+        CHECK(flow.flow_octets == 100);
+    }
+}
+
+TEST_CASE("a NetFlow v9 record's sampling interval is its sampling rate", "[flow][netflow][sampling]")
+{
+    uint16_t field{0};
+    SECTION("SAMPLING_INTERVAL")
+    {
+        field = SAMPLING_INTERVAL;
+    }
+    SECTION("FLOW_SAMPLER_RANDOM_INTERVAL")
+    {
+        field = SAMPLER_RANDOM_INTERVAL;
+    }
+    auto template_set = flow_set(0, template_record(256, {{SOURCE_IPV4_ADDRESS, 4}, {field, 4}}));
+    Bytes record{192, 0, 2, 1};
+    append_32(record, 1000);
+    NFSample sample;
+    REQUIRE(decode_datagram(netflow_v9_message(2, concatenate({template_set, flow_set(256, record)})), "netflow-v9-sampling-" + std::to_string(field), sample));
+    REQUIRE(sample.flows.size() == 1);
+    CHECK(sample.flows[0].sampling_rate == 1000);
+}
+
+TEST_CASE("an IPFIX record's sampling fields give its sampling rate", "[flow][netflow][ipfix][sampling]")
+{
+    Fields fields{{SOURCE_IPV4_ADDRESS, 4}};
+    Bytes record{192, 0, 2, 1};
+    uint32_t rate{0};
+    std::string listener;
+    SECTION("samplingInterval")
+    {
+        fields.emplace_back(SAMPLING_INTERVAL, 4);
+        append_32(record, 1000);
+        rate = 1000;
+        listener = "ipfix-sampling-interval";
+    }
+    SECTION("samplingInterval in 2 bytes, which RFC 7011 section 6.2 allows")
+    {
+        fields.emplace_back(SAMPLING_INTERVAL, 2);
+        append_16(record, 1000);
+        rate = 1000;
+        listener = "ipfix-sampling-interval-2";
+    }
+    SECTION("samplerRandomInterval")
+    {
+        fields.emplace_back(SAMPLER_RANDOM_INTERVAL, 4);
+        append_32(record, 1000);
+        rate = 1000;
+        listener = "ipfix-sampler-random-interval";
+    }
+    SECTION("samplingPacketInterval and samplingPacketSpace: 1 packet taken, then 999 skipped")
+    {
+        fields.emplace_back(SAMPLING_PACKET_INTERVAL, 4);
+        fields.emplace_back(SAMPLING_PACKET_SPACE, 4);
+        append_32(record, 1);
+        append_32(record, 999);
+        rate = 1000;
+        listener = "ipfix-sampling-packet-interval";
+    }
+    SECTION("samplingPacketInterval and samplingPacketSpace: 2 packets taken, then 198 skipped")
+    {
+        fields.emplace_back(SAMPLING_PACKET_INTERVAL, 4);
+        fields.emplace_back(SAMPLING_PACKET_SPACE, 4);
+        append_32(record, 2);
+        append_32(record, 198);
+        rate = 100;
+        listener = "ipfix-sampling-packet-interval-2";
+    }
+    SECTION("samplingPacketInterval and samplingPacketSpace that do not divide: 1 in 500.5 rounds to 1 in 501")
+    {
+        fields.emplace_back(SAMPLING_PACKET_INTERVAL, 4);
+        fields.emplace_back(SAMPLING_PACKET_SPACE, 4);
+        append_32(record, 2);
+        append_32(record, 999);
+        rate = 501;
+        listener = "ipfix-sampling-packet-interval-rounded";
+    }
+    SECTION("samplingProbability")
+    {
+        fields.emplace_back(SAMPLING_PROBABILITY, 8);
+        append_double(record, 0.001);
+        rate = 1000;
+        listener = "ipfix-sampling-probability";
+    }
+    SECTION("samplingProbability in 4 bytes, which RFC 7011 section 6.2 allows")
+    {
+        fields.emplace_back(SAMPLING_PROBABILITY, 4);
+        append_float(record, 0.01f);
+        rate = 100;
+        listener = "ipfix-sampling-probability-4";
+    }
+    SECTION("samplingProbability of 1 in 3 in 4 bytes, whose inverse is just under 3")
+    {
+        fields.emplace_back(SAMPLING_PROBABILITY, 4);
+        append_float(record, 1.0f / 3);
+        rate = 3;
+        listener = "ipfix-sampling-probability-third";
+    }
+    SECTION("samplingInterval with samplingPacketInterval and samplingPacketSpace: samplingInterval wins")
+    {
+        fields.emplace_back(SAMPLING_PACKET_INTERVAL, 4);
+        fields.emplace_back(SAMPLING_PACKET_SPACE, 4);
+        fields.emplace_back(SAMPLING_INTERVAL, 4);
+        append_32(record, 1);
+        append_32(record, 99);
+        append_32(record, 1000);
+        rate = 1000;
+        listener = "ipfix-sampling-interval-first";
+    }
+    SECTION("samplingPacketInterval without samplingPacketSpace: the rate is unknown")
+    {
+        fields.emplace_back(SAMPLING_PACKET_INTERVAL, 4);
+        append_32(record, 1000);
+        listener = "ipfix-sampling-packet-interval-alone";
+    }
+    SECTION("samplingInterval then samplerRandomInterval 0: the 0 is ignored")
+    {
+        fields.emplace_back(SAMPLING_INTERVAL, 4);
+        fields.emplace_back(SAMPLER_RANDOM_INTERVAL, 4);
+        append_32(record, 1000);
+        append_32(record, 0);
+        rate = 1000;
+        listener = "ipfix-sampling-interval-then-0";
+    }
+    SECTION("samplingInterval then a shorter samplerRandomInterval: the second wins")
+    {
+        fields.emplace_back(SAMPLING_INTERVAL, 4);
+        fields.emplace_back(SAMPLER_RANDOM_INTERVAL, 2);
+        append_32(record, 1000);
+        append_16(record, 7);
+        rate = 7;
+        listener = "ipfix-sampling-interval-then-shorter";
+    }
+    SECTION("samplingInterval in 8 bytes, too large for a 32-bit rate: the rate is unknown")
+    {
+        fields.emplace_back(SAMPLING_INTERVAL, 8);
+        append_64(record, 0x1000003e8);
+        listener = "ipfix-sampling-interval-over-32-bits";
+    }
+    SECTION("samplingPacketSpace in 8 bytes, too large for 32 bits: the space is ignored, so the rate is unknown")
+    {
+        fields.emplace_back(SAMPLING_PACKET_INTERVAL, 4);
+        fields.emplace_back(SAMPLING_PACKET_SPACE, 8);
+        append_32(record, 1);
+        append_64(record, 0x1000003e7);
+        listener = "ipfix-sampling-packet-space-over-32-bits";
+    }
+    SECTION("samplingPacketSpace 0: every packet is sampled")
+    {
+        fields.emplace_back(SAMPLING_PACKET_INTERVAL, 4);
+        fields.emplace_back(SAMPLING_PACKET_SPACE, 4);
+        append_32(record, 5);
+        append_32(record, 0);
+        rate = 1;
+        listener = "ipfix-sampling-packet-space-0";
+    }
+    SECTION("samplingInterval longer than 8 bytes: the rate is unknown")
+    {
+        fields.emplace_back(SAMPLING_INTERVAL, 16);
+        append_64(record, 0);
+        append_64(record, 1000);
+        listener = "ipfix-sampling-interval-16";
+    }
+    SECTION("no sampling field: the rate is unknown")
+    {
+        listener = "ipfix-sampling-none";
+    }
+    SECTION("samplingInterval 0: the rate is unknown")
+    {
+        fields.emplace_back(SAMPLING_INTERVAL, 4);
+        append_32(record, 0);
+        listener = "ipfix-sampling-interval-0";
+    }
+    SECTION("samplingPacketInterval 0: the rate is unknown")
+    {
+        fields.emplace_back(SAMPLING_PACKET_INTERVAL, 4);
+        fields.emplace_back(SAMPLING_PACKET_SPACE, 4);
+        append_32(record, 0);
+        append_32(record, 999);
+        listener = "ipfix-sampling-packet-interval-0";
+    }
+    SECTION("samplingProbability 0: the rate is unknown")
+    {
+        fields.emplace_back(SAMPLING_PROBABILITY, 8);
+        append_double(record, 0);
+        listener = "ipfix-sampling-probability-0";
+    }
+    SECTION("samplingProbability above 1: the rate is unknown")
+    {
+        fields.emplace_back(SAMPLING_PROBABILITY, 8);
+        append_double(record, 2);
+        listener = "ipfix-sampling-probability-2";
+    }
+    SECTION("samplingProbability not a number: the rate is unknown")
+    {
+        fields.emplace_back(SAMPLING_PROBABILITY, 8);
+        append_double(record, std::numeric_limits<double>::quiet_NaN());
+        listener = "ipfix-sampling-probability-nan";
+    }
+    SECTION("samplingPacketSpace too large for a 32-bit rate: the rate is unknown")
+    {
+        fields.emplace_back(SAMPLING_PACKET_INTERVAL, 4);
+        fields.emplace_back(SAMPLING_PACKET_SPACE, 4);
+        append_32(record, 1);
+        append_32(record, 0xffffffff);
+        listener = "ipfix-sampling-packet-space-max";
+    }
+    SECTION("samplingProbability then samplingProbability 0: the 0 is ignored")
+    {
+        fields.emplace_back(SAMPLING_PROBABILITY, 8);
+        fields.emplace_back(SAMPLING_PROBABILITY, 8);
+        append_double(record, 0.001);
+        append_double(record, 0);
+        rate = 1000;
+        listener = "ipfix-sampling-probability-then-0";
+    }
+    SECTION("samplingProbability then samplingProbability in 2 bytes: the second is ignored")
+    {
+        fields.emplace_back(SAMPLING_PROBABILITY, 8);
+        fields.emplace_back(SAMPLING_PROBABILITY, 2);
+        append_double(record, 0.001);
+        append_16(record, 0x3c00);
+        rate = 1000;
+        listener = "ipfix-sampling-probability-then-2-bytes";
+    }
+    SECTION("samplingProbability then a negative samplingProbability: the second is ignored")
+    {
+        fields.emplace_back(SAMPLING_PROBABILITY, 8);
+        fields.emplace_back(SAMPLING_PROBABILITY, 8);
+        append_double(record, 0.001);
+        append_double(record, -0.5);
+        rate = 1000;
+        listener = "ipfix-sampling-probability-then-negative";
+    }
+    SECTION("samplingProbability then one too small for a 32-bit rate: the second is ignored")
+    {
+        fields.emplace_back(SAMPLING_PROBABILITY, 8);
+        fields.emplace_back(SAMPLING_PROBABILITY, 8);
+        append_double(record, 0.001);
+        append_double(record, 1e-12);
+        rate = 1000;
+        listener = "ipfix-sampling-probability-then-tiny";
+    }
+    SECTION("samplingPacketInterval and samplingPacketSpace too large for a 32-bit rate: samplingProbability gives the rate")
+    {
+        fields.emplace_back(SAMPLING_PACKET_INTERVAL, 4);
+        fields.emplace_back(SAMPLING_PACKET_SPACE, 4);
+        fields.emplace_back(SAMPLING_PROBABILITY, 8);
+        append_32(record, 1);
+        append_32(record, 0xffffffff);
+        append_double(record, 0.001);
+        rate = 1000;
+        listener = "ipfix-sampling-packet-space-max-then-probability";
+    }
+    SECTION("samplingProbability too small for a 32-bit rate: the rate is unknown")
+    {
+        fields.emplace_back(SAMPLING_PROBABILITY, 8);
+        append_double(record, 1e-12);
+        listener = "ipfix-sampling-probability-tiny";
+    }
+    NFSample sample;
+    REQUIRE(decode_ipfix(fields, record, listener, sample));
+    REQUIRE(sample.flows.size() == 1);
+    CHECK(sample.flows[0].sampling_rate == rate);
+}
+
+TEST_CASE("a NetFlow v9 record's sampling interval 0 after another is ignored", "[flow][netflow][sampling]")
+{
+    auto template_set = flow_set(0, template_record(256, {{SAMPLING_INTERVAL, 4}, {SAMPLER_RANDOM_INTERVAL, 4}}));
+    Bytes record;
+    append_32(record, 1000);
+    append_32(record, 0);
+    NFSample sample;
+    REQUIRE(decode_datagram(netflow_v9_message(2, concatenate({template_set, flow_set(256, record)})), "netflow-v9-sampling-then-0", sample));
+    REQUIRE(sample.flows.size() == 1);
+    CHECK(sample.flows[0].sampling_rate == 1000);
+}
+
+TEST_CASE("a NetFlow v9 or IPFIX count sent twice takes its last value", "[flow][netflow][ipfix]")
+{
+    // the second, shorter, field must not leave bytes of the first behind
+    Fields fields{{OCTET_DELTA_COUNT, 4}, {OCTET_DELTA_COUNT, 1}};
+    Bytes record;
+    append_32(record, 0x1234);
+    record.push_back(0x56);
+    NFSample sample;
+    SECTION("IPFIX")
+    {
+        REQUIRE(decode_ipfix(fields, record, "ipfix-count-twice", sample));
+    }
+    SECTION("NetFlow v9")
+    {
+        auto template_set = flow_set(0, template_record(256, fields));
+        REQUIRE(decode_datagram(netflow_v9_message(2, concatenate({template_set, flow_set(256, record)})), "netflow-v9-count-twice", sample));
+    }
+    REQUIRE(sample.flows.size() == 1);
+    CHECK(sample.flows[0].flow_octets == 0x56);
+}
+
+TEST_CASE("NetFlow v9 and IPFIX byte and packet counts keep all 8 bytes", "[flow][netflow][ipfix]")
+{
+    // more than 32 bits can hold
+    constexpr uint64_t octets = 0x100000001ULL * 1000;
+    constexpr uint64_t packets = 0x100000002ULL;
+    Fields fields{{OCTET_DELTA_COUNT, 8}, {PACKET_DELTA_COUNT, 8}};
+    Bytes record;
+    append_64(record, octets);
+    append_64(record, packets);
+    NFSample sample;
+    SECTION("IPFIX")
+    {
+        REQUIRE(decode_ipfix(fields, record, "ipfix-64-bit-counts", sample));
+    }
+    SECTION("NetFlow v9")
+    {
+        auto template_set = flow_set(0, template_record(256, fields));
+        REQUIRE(decode_datagram(netflow_v9_message(2, concatenate({template_set, flow_set(256, record)})), "netflow-v9-64-bit-counts", sample));
+    }
+    REQUIRE(sample.flows.size() == 1);
+    CHECK(sample.flows[0].flow_octets == octets);
+    CHECK(sample.flows[0].flow_packets == packets);
 }

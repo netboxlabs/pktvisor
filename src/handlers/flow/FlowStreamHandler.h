@@ -14,6 +14,7 @@
 #include "VisorLRUList.h"
 #include "utils.h"
 #include <string>
+#include <unordered_map>
 
 namespace visor::handler::flow {
 
@@ -79,8 +80,8 @@ typedef std::unordered_map<std::string, DeviceEnrich> EnrichData;
 struct FlowData {
     bool is_ipv6;
     FLOW_IP_PROTOCOL l4;
-    size_t payload_size;
-    uint32_t packets;
+    uint64_t payload_size;
+    uint64_t packets;
     uint8_t tos;
     pcpp::IPv4Address ipv4_in;
     pcpp::IPv4Address ipv4_out;
@@ -90,6 +91,8 @@ struct FlowData {
     uint16_t dst_port;
     std::optional<uint32_t> if_in_index;
     std::optional<uint32_t> if_out_index;
+    // the flow's packets were sampled 1 in this many; 0 when the rate is unknown
+    uint32_t sampling_rate;
 };
 
 struct FlowPacket {
@@ -225,6 +228,8 @@ struct FlowDevice {
 
     Counter total;
     Counter filtered;
+    Counter unknownSamplingRate;
+    TopN<uint32_t> topSamplingRates;
 
     TopN<uint32_t> topInIfIndexBytes;
     TopN<uint32_t> topOutIfIndexBytes;
@@ -236,6 +241,8 @@ struct FlowDevice {
     FlowDevice()
         : total(FLOW_SCHEMA, {"records_flows"}, "Count of total flows records that match the configured filter(s) (if any)")
         , filtered(FLOW_SCHEMA, {"records_filtered"}, "Count of total flows records seen that did not match the configured filter(s) (if any)")
+        , unknownSamplingRate(FLOW_SCHEMA, {"records_unknown_sampling_rate"}, "Count of flow records with no known sampling rate, counted as sent: the exporter sent no rate and the device has no sample_rate")
+        , topSamplingRates(FLOW_SCHEMA, "sampling_rate", {"top_sampling_rates"}, "Top sampling rates of flow records (1 packet sampled in this many), by number of records")
         , topInIfIndexBytes(FLOW_SCHEMA, "interface", {"top_in_interfaces_bytes"}, "Top input interfaces by bytes")
         , topOutIfIndexBytes(FLOW_SCHEMA, "interface", {"top_out_interfaces_bytes"}, "Top output interfaces by bytes")
         , topInIfIndexPackets(FLOW_SCHEMA, "interface", {"top_in_interfaces_packets"}, "Top input interfaces by packets")
@@ -245,6 +252,8 @@ struct FlowDevice {
 
     void set_topn_settings(size_t topn_count, uint64_t percentile_threshold)
     {
+        // every rate in use is shown, however few records it has: a rate set on a few interfaces is still a rate
+        topSamplingRates.set_settings(topn_count, 0);
         topInIfIndexBytes.set_settings(topn_count, percentile_threshold);
         topOutIfIndexBytes.set_settings(topn_count, percentile_threshold);
         topInIfIndexPackets.set_settings(topn_count, percentile_threshold);
@@ -368,6 +377,14 @@ class FlowStreamHandler final : public visor::StreamMetricsHandler<FlowMetricsMa
     std::vector<std::pair<uint32_t, uint32_t>> _parsed_port_list;
 
     bool _sample_rate_scaling;
+    // device_map's sample_rate of a device, for its NetFlow and IPFIX flows
+    struct DeviceSampleRate {
+        uint32_t rate{0};
+        // sample_rate_override: the rate replaces the rate the exporter sent too, not only a missing one
+        bool replaces_sent{false};
+    };
+    // keyed as devices are named
+    std::unordered_map<std::string, DeviceSampleRate> _device_sample_rates;
 
     enum Filters {
         OnlyIps,
@@ -427,7 +444,7 @@ public:
     // visor::AbstractModule
     std::vector<std::string> own_label_names() const override
     {
-        return {"device", "device_interface", "lat", "lon", "conversation", "geo_loc", "asn", "ip", "port", "ip_port", "dscp", "ecn", "interface"};
+        return {"device", "device_interface", "lat", "lon", "conversation", "geo_loc", "asn", "ip", "port", "ip_port", "dscp", "ecn", "interface", "sampling_rate"};
     }
 
     std::string schema_key() const override

@@ -7,6 +7,7 @@
 #include "HandlerModulePlugin.h"
 #include "Tos.h"
 #include <fmt/format.h>
+#include <limits>
 #ifdef _WIN32
 #include <ws2tcpip.h>
 #else
@@ -24,6 +25,12 @@ static void parse_config_host_specs(const std::vector<std::string> &specs, lib::
     } catch (const lib::utils::UtilsException &e) {
         throw ConfigException(e.what());
     }
+}
+
+// a flow's count scaled by its sampling rate, which stops at the largest count rather than wrap
+static uint64_t scale_count(uint64_t count, uint32_t rate)
+{
+    return count > std::numeric_limits<uint64_t>::max() / rate ? std::numeric_limits<uint64_t>::max() : count * rate;
 }
 
 static std::string ip_summarization(const pcpp::IPAddress &ip, SummaryData *summary)
@@ -119,6 +126,7 @@ void FlowStreamHandler::start()
     }
 
     EnrichData enrich_data;
+    _device_sample_rates.clear();
     if (config_exists("device_map")) {
         auto devices = config_get<std::shared_ptr<Configurable>>("device_map");
         for (const auto &device : devices->get_all_keys()) {
@@ -156,10 +164,40 @@ void FlowStreamHandler::start()
                     enrich_device.interfaces[if_index] = {interface_map->config_get<std::string>("name"), std::string()};
                 }
             }
+            std::optional<uint32_t> sample_rate;
+            if (device_map->config_exists("sample_rate")) {
+                uint64_t rate{0};
+                try {
+                    rate = device_map->config_get<uint64_t>("sample_rate");
+                } catch (const ConfigException &) {
+                    // not a whole number: refused below, as 0 is
+                }
+                if (rate < 1 || rate > UINT32_MAX) {
+                    throw StreamHandlerException(fmt::format("FlowHandler: 'device_map' config with device IP {} has an invalid 'sample_rate': it must be a whole number from 1 to 4294967295", device));
+                }
+                sample_rate = static_cast<uint32_t>(rate);
+            }
+            bool sample_rate_override{false};
+            if (device_map->config_exists("sample_rate_override")) {
+                try {
+                    sample_rate_override = device_map->config_get<bool>("sample_rate_override");
+                } catch (const ConfigException &) {
+                    throw StreamHandlerException(fmt::format("FlowHandler: 'device_map' config with device IP {} has an invalid 'sample_rate_override': it must be true or false", device));
+                }
+                if (sample_rate_override && !sample_rate.has_value()) {
+                    throw StreamHandlerException(fmt::format("FlowHandler: 'device_map' config with device IP {} has 'sample_rate_override' but no 'sample_rate'", device));
+                }
+            }
             // keyed as devices are named, so a key written in IPv4-mapped form still matches its IPv4 device. A key
             // in IPv4 form for the same device takes precedence
             if (auto key = visor::input::flow::unmapped_ip(device); key == device || !devices->config_exists(key)) {
                 enrich_data[key] = enrich_device;
+                // the rate comes from the entry the name comes from, also when two IPv4-mapped spellings both apply
+                if (sample_rate.has_value()) {
+                    _device_sample_rates[key] = {*sample_rate, sample_rate_override};
+                } else {
+                    _device_sample_rates.erase(key);
+                }
             }
         }
     }
@@ -375,9 +413,10 @@ void FlowStreamHandler::process_sflow_cb(const SFSample &payload, [[maybe_unused
             break;
         }
 
+        flow.sampling_rate = sample.meanSkipCount;
         if (_sample_rate_scaling) {
             flow.packets = sample.meanSkipCount;
-            flow.payload_size = static_cast<size_t>(sample.meanSkipCount) * sample.sampledPacketSize;
+            flow.payload_size = static_cast<uint64_t>(sample.meanSkipCount) * sample.sampledPacketSize;
         } else {
             flow.packets = 1;
             flow.payload_size = sample.sampledPacketSize;
@@ -442,6 +481,12 @@ void FlowStreamHandler::process_netflow_cb(const std::string &senderIP, const NF
         }
     }
 
+    // device_map's sample_rate: for flows the exporter sent no rate for, or for every flow with sample_rate_override
+    DeviceSampleRate device_sample_rate;
+    if (auto it = _device_sample_rates.find(packet.device_id); it != _device_sample_rates.end()) {
+        device_sample_rate = it->second;
+    }
+
     for (const auto &sample : payload.flows) {
         FlowData flow = {};
         if (sample.is_ipv6) {
@@ -458,8 +503,13 @@ void FlowStreamHandler::process_netflow_cb(const std::string &senderIP, const NF
             break;
         }
 
+        flow.sampling_rate = sample.sampling_rate && !device_sample_rate.replaces_sent ? sample.sampling_rate : device_sample_rate.rate;
         flow.packets = sample.flow_packets;
         flow.payload_size = sample.flow_octets;
+        if (_sample_rate_scaling && flow.sampling_rate > 1) {
+            flow.packets = scale_count(flow.packets, flow.sampling_rate);
+            flow.payload_size = scale_count(flow.payload_size, flow.sampling_rate);
+        }
         flow.tos = sample.tos;
 
         flow.src_port = sample.src_port;
@@ -647,6 +697,8 @@ void FlowMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, [[mayb
         if (group_enabled(group::FlowMetrics::Counters)) {
             _devices_metrics[deviceId]->total += device.second->total;
             _devices_metrics[deviceId]->filtered += device.second->filtered;
+            _devices_metrics[deviceId]->unknownSamplingRate += device.second->unknownSamplingRate;
+            _devices_metrics[deviceId]->topSamplingRates.merge(device.second->topSamplingRates);
         }
 
         if (group_enabled(group::FlowMetrics::ByBytes) && group_enabled(group::FlowMetrics::TopInterfaces)) {
@@ -762,6 +814,8 @@ void FlowMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::LabelMa
         if (group_enabled(group::FlowMetrics::Counters)) {
             device.second->total.to_prometheus(ser, device_labels);
             device.second->filtered.to_prometheus(ser, device_labels);
+            device.second->unknownSamplingRate.to_prometheus(ser, device_labels);
+            device.second->topSamplingRates.to_prometheus(ser, device_labels, [](const uint32_t &val) { return std::to_string(val); });
         }
 
         if (group_enabled(group::FlowMetrics::ByBytes) && group_enabled(group::FlowMetrics::TopInterfaces)) {
@@ -930,6 +984,8 @@ void FlowMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, times
         if (group_enabled(group::FlowMetrics::Counters)) {
             device.second->total.to_opentelemetry(scope, start_ts, end_ts, device_labels);
             device.second->filtered.to_opentelemetry(scope, start_ts, end_ts, device_labels);
+            device.second->unknownSamplingRate.to_opentelemetry(scope, start_ts, end_ts, device_labels);
+            device.second->topSamplingRates.to_opentelemetry(scope, start_ts, end_ts, device_labels, [](const uint32_t &val) { return std::to_string(val); });
         }
 
         if (group_enabled(group::FlowMetrics::ByBytes) && group_enabled(group::FlowMetrics::TopInterfaces)) {
@@ -1097,6 +1153,8 @@ void FlowMetricsBucket::to_json(json &j) const
         if (group_enabled(group::FlowMetrics::Counters)) {
             device.second->total.to_json(j["devices"][deviceId]);
             device.second->filtered.to_json(j["devices"][deviceId]);
+            device.second->unknownSamplingRate.to_json(j["devices"][deviceId]);
+            device.second->topSamplingRates.to_json(j["devices"][deviceId], [](const uint32_t &val) { return std::to_string(val); });
         }
 
         if (group_enabled(group::FlowMetrics::ByBytes) && group_enabled(group::FlowMetrics::TopInterfaces)) {
@@ -1262,6 +1320,11 @@ void FlowMetricsBucket::process_flow(bool deep, const FlowPacket &payload, FlowC
     for (const auto &flow : payload.flow_data) {
         if (group_enabled(group::FlowMetrics::Counters)) {
             ++device_flow->total;
+            if (flow.sampling_rate) {
+                device_flow->topSamplingRates.update(flow.sampling_rate);
+            } else {
+                ++device_flow->unknownSamplingRate;
+            }
         }
         if (flow.if_in_index.has_value()) {
             if (!device_flow->interfaces.count(flow.if_in_index.value())) {
