@@ -167,6 +167,46 @@ handlers:
           - http_response_phases
 ```
 
+### dns
+
+Sends one DNS query over UDP to each target every interval, to monitor a resolver directly. `target` is the
+resolver's IP address or hostname.
+
+#### Configuration
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `test_type` | string | — | Set to `"dns"` |
+| `targets.<name>.target` | string | — | The resolver's IP address or hostname |
+| `targets.<name>.port` | uint64 | 53 | The resolver's port, from 1 to 65535 |
+| `qname` | string | **required** | DNS name to query, checked as for `doh` |
+| `qtype` | string | `"A"` | DNS query type, case insensitive, checked as for `doh` |
+| `interval_msec` | uint64 | 5000 | How often to issue a probe, in milliseconds |
+| `timeout_msec` | uint64 | 2000 | How long to wait for the reply, in milliseconds, from 1 to `interval_msec` |
+
+Per-target `headers` and `resolve`, `proxy`, `tls` and the HTTP response checks are rejected for `dns`.
+
+#### Success semantics
+
+Each attempt sends the query from its own socket, with a random transaction ID. A reply counts only if it
+carries that ID and either echoes the question (the same name in any case, the same type and class `IN`) or
+carries no question and an error rcode. Anything else is ignored, and the attempt keeps waiting. Each attempt
+counts once in `attempts`, and its outcome in one of:
+
+| Outcome | Counted in |
+|---------|------------|
+| The reply's rcode is NOERROR | `successes`, `top_rcodes` `NOERROR`, the response time metrics |
+| The reply's rcode is another, such as NXDOMAIN, SERVFAIL or REFUSED | `dns_response_failures`, `top_rcodes` |
+| A record the reply declares does not parse | `dns_response_failures`, `top_rcodes` `PARSE_ERROR` |
+| No reply within `timeout_msec` | `packets_timeout` |
+| The resolver's host answers with ICMP port unreachable | `connect_failures` |
+| The target's hostname does not resolve | `dns_lookup_failures` |
+
+The answer itself is not checked: a NOERROR reply with no records is a success. A truncated reply counts by its
+rcode; the probe does not retry over TCP. Unreachable errors depend on the platform: on Linux and macOS a port
+unreachable is a connect failure, while a host or network unreachable can end as a timeout; on Windows a closed
+port is a timeout.
+
 ---
 
 ## Metrics
@@ -185,8 +225,8 @@ All metrics are per-target (keyed by the name given in the `targets` config map)
 | `http_status_failures` | HTTP/DoH responses whose HTTP status failed the configured status checks (default: any status outside 2xx/3xx). See [Success semantics](#success-semantics) above for the full `failure_status`/`expected_status` precedence — this counter fires whenever that evaluation lands on "fail," whether by the default 2xx/3xx rule, an `expected_status` miss, or a `failure_status` hit. |
 | `content_failures` | HTTP responses whose status passed the status check but at least one configured response assertion failed — body (`expected_body`, `expected_body_regex`, `not_contains`, `body_not_matches_regex`), JSON (`json_path`/`json_equals`), size (`min_response_size_bytes`/`max_response_size_bytes`), header (`fail_if_header_matches`/`fail_if_header_not_matches`, `max_last_modified_diff_secs`) or protocol version (`valid_http_versions`). Never incremented together with `successes` or `http_status_failures` for the same response — HTTP-only (not applicable to `doh`, which has no response-assertion config). |
 | `top_status_codes` | Top HTTP status codes observed (e.g. `"200"`, `"404"`, `"503"`) |
-| `dns_response_failures` | DoH responses with HTTP 2xx/3xx but a non-NOERROR or unparseable DNS rcode. Written for `doh` targets only |
-| `top_rcodes` | Top DNS response codes observed in DoH probes (e.g. `"NOERROR"`, `"NXDOMAIN"`, `"SRVFAIL"`, `"PARSE_ERROR"`). Written for `doh` targets only |
+| `dns_response_failures` | DNS replies that were not NOERROR or did not parse: for `doh`, responses with HTTP 2xx/3xx; for `dns`, every reply. Written for `doh` and `dns` targets only |
+| `top_rcodes` | Top DNS response codes observed in DoH and DNS probes (e.g. `"NOERROR"`, `"NXDOMAIN"`, `"SRVFAIL"`, `"PARSE_ERROR"`). Written for `doh` and `dns` targets only |
 | `tls_cert_expiry_epoch_sec` | Unix timestamp (seconds) of the earliest `notAfter` in the target's presented TLS certificate chain. Only present once at least one sample has carried cert info (absent entirely for plain-HTTP targets). On merge/rollup, the **latest non-zero value wins** (last-known-good, not max-of-window) — see the keep-alive note below for why this matters. Example alerting expression: fire a warning when `tls_cert_expiry_epoch_sec - time() < 14 * 86400` (certificate expires within 14 days). |
 
 **Keep-alive / cert-cache note:** each netprobe input stream shares one libcurl multi-handle (connection pool) across all its `http`/`doh` targets, so TCP+TLS connections are reused (keep-alive) across probe intervals whenever the server allows it. libcurl's `CERTINFO` is only populated on transfers that actually perform a fresh TLS handshake — a request served over a reused pooled connection reports no cert info at all. To keep `tls_cert_expiry_epoch_sec` from flapping to "absent" every time a connection is reused, the probe caches the last known expiry per target and reports it on every sample until a fresh handshake supersedes it.
@@ -248,13 +288,20 @@ Written only in a window where they are above 0:
 | `packets_timeout` | Probes that timed out |
 | `http_status_failures` | HTTP/DoH responses whose HTTP status failed the status checks |
 | `content_failures` | HTTP responses whose status passed but a response assertion failed |
-| `dns_response_failures` | `doh` only: responses with HTTP 2xx/3xx but a non-NOERROR or unparseable DNS rcode |
+| `dns_response_failures` | `doh` and `dns` only: DNS replies that were not NOERROR or did not parse |
 
 A failure counter that is missing in a window in which the target's `attempts` is written was 0 in that
 window. The presence of a target's series does not mean it was probed in that window. A `ping` or `tcp`
-probe counts its attempt when it is sent and its reply or timeout when that arrives, which can be in the
-next window: that window then has the target with `attempts` 0. `http` and `doh` count the attempt with
-its result. A target with neither a probe nor a result in a window has no series in that window.
+probe counts its attempt when it is sent. A `ping` reply or timeout, and a `tcp` timeout, counts in the
+window in which it arrives, which can be the next one; a `tcp` connect that completes after its window
+closed is not counted. A window in which no probe was sent can then have the target with `attempts` 0.
+`http`, `doh` and `dns` count the attempt with its result. A target with neither a probe nor a result in a
+window has no series in that window.
+
+A `ping` or `tcp` probe that fails before it sends, for example because its target's name does not
+resolve, counts the failure with no attempt. A target whose name stops resolving then has `attempts` and
+`successes` at 0 and `dns_lookup_failures` above 0 in every window, so a ratio of successes to attempts
+gets no data rather than 0. This is the same under `counters`.
 
 A query that reads a failure counter's instant value gets no data for a healthy target, not 0: query it
 over a range, such as `sum_over_time(netprobe_connect_failures[5m]) > 0`, or add a fallback such as
