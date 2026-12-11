@@ -18,14 +18,20 @@
 #endif
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
+#include <initializer_list>
+#include <memory>
 #include <mutex>
+#include <pcapplusplus/IPv4Layer.h>
 #include <pcapplusplus/Packet.h>
 #include <pcapplusplus/PcapFileDevice.h>
 #include <pcapplusplus/UdpLayer.h>
+#include <utility>
 #include <vector>
 #ifndef _WIN32
 #include <netinet/in.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -81,6 +87,157 @@ const char *not_dual_stack()
     ::close(fd);
     return dual ? nullptr : "a socket bound to :: receives only from IPv6 peers here";
 #endif
+}
+
+constexpr uint16_t OCTET_DELTA_COUNT = 1;
+constexpr uint16_t PROTOCOL_IDENTIFIER = 4;
+constexpr uint16_t SOURCE_TRANSPORT_PORT = 7;
+constexpr uint16_t SOURCE_IPV4_ADDRESS = 8;
+constexpr uint16_t IP_VERSION = 60;
+constexpr uint16_t DATA_LINK_FRAME_SECTION = 315;
+constexpr uint16_t VARIABLE_LENGTH = 0xffff;
+
+void append_16(std::vector<uint8_t> &bytes, size_t value)
+{
+    bytes.push_back(static_cast<uint8_t>(value >> 8));
+    bytes.push_back(static_cast<uint8_t>(value));
+}
+
+// Copies bytes to the end of memory that is followed by a page no one may read, so that reading past the end of them
+// crashes. Elsewhere such a read could land on anything and go unnoticed. Windows gets a plain copy
+class GuardedBytes
+{
+public:
+    explicit GuardedBytes(const std::vector<uint8_t> &bytes)
+    {
+#ifdef _WIN32
+        _copy = bytes;
+        _data = _copy.data();
+#else
+        auto page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        _size = ((bytes.size() + page - 1) / page + 1) * page;
+        auto mapped = mmap(nullptr, _size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        REQUIRE(mapped != MAP_FAILED);
+        _mapped = static_cast<uint8_t *>(mapped);
+        REQUIRE(mprotect(_mapped + _size - page, page, PROT_NONE) == 0);
+        _data = _mapped + _size - page - bytes.size();
+        std::memcpy(_data, bytes.data(), bytes.size());
+#endif
+    }
+    GuardedBytes(const GuardedBytes &) = delete;
+    GuardedBytes &operator=(const GuardedBytes &) = delete;
+    ~GuardedBytes()
+    {
+#ifndef _WIN32
+        if (_mapped) {
+            munmap(_mapped, _size);
+        }
+#endif
+    }
+    uint8_t *data()
+    {
+        return _data;
+    }
+
+private:
+    uint8_t *_data{nullptr};
+#ifdef _WIN32
+    std::vector<uint8_t> _copy;
+#else
+    uint8_t *_mapped{nullptr};
+    size_t _size{0};
+#endif
+};
+
+using Fields = std::vector<std::pair<uint16_t, uint16_t>>;
+using Bytes = std::vector<uint8_t>;
+
+// A template record, the same in NetFlow v9 and IPFIX: its id, then its (field type, length) pairs
+Bytes template_record(uint16_t id, const Fields &fields)
+{
+    Bytes record;
+    append_16(record, id);
+    append_16(record, fields.size());
+    for (auto [type, length] : fields) {
+        append_16(record, type);
+        append_16(record, length);
+    }
+    return record;
+}
+
+// A NetFlow v9 flowset or an IPFIX set: its id, its length, then the body
+Bytes flow_set(uint16_t id, const Bytes &body)
+{
+    Bytes bytes;
+    append_16(bytes, id);
+    append_16(bytes, 4 + body.size());
+    bytes.insert(bytes.end(), body.begin(), body.end());
+    return bytes;
+}
+
+Bytes concatenate(std::initializer_list<Bytes> parts)
+{
+    Bytes bytes;
+    for (const auto &part : parts) {
+        bytes.insert(bytes.end(), part.begin(), part.end());
+    }
+    return bytes;
+}
+
+// An IPFIX message from observation domain 1, then the given bytes
+Bytes ipfix_message(const Bytes &sets)
+{
+    Bytes message{0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    message.insert(message.end(), sets.begin(), sets.end());
+    message[2] = static_cast<uint8_t>(message.size() >> 8);
+    message[3] = static_cast<uint8_t>(message.size());
+    return message;
+}
+
+// A NetFlow v9 datagram from source 1 that declares the given number of records, then the given bytes
+Bytes netflow_v9_message(uint16_t records, const Bytes &flowsets)
+{
+    Bytes message{0, 9};
+    append_16(message, records);
+    message.insert(message.end(), {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1});
+    message.insert(message.end(), flowsets.begin(), flowsets.end());
+    return message;
+}
+
+// Decodes a datagram that ends just before memory that can't be read. listener keeps its templates apart from other
+// tests' templates
+bool decode_datagram(const Bytes &datagram, const std::string &listener, NFSample &sample)
+{
+    GuardedBytes guarded(datagram);
+    sample.raw_sample = guarded.data();
+    sample.raw_sample_len = static_cast<uint32_t>(datagram.size());
+    sample.listener_id = listener;
+    auto decoded = process_netflow_packet(&sample);
+    sample.raw_sample = nullptr;
+    return decoded;
+}
+
+// Decodes an IPFIX message that carries template 256 of the given (information element, length) fields, then one data
+// set of that template with the given body. The message ends where the data set ends
+bool decode_ipfix(const Fields &fields, const Bytes &data_set_body, const std::string &listener, NFSample &sample)
+{
+    return decode_datagram(ipfix_message(concatenate({flow_set(2, template_record(256, fields)), flow_set(256, data_set_body)})), listener, sample);
+}
+
+// The number of UDP datagrams in a capture
+size_t udp_datagrams(const std::string &pcap)
+{
+    auto reader = std::unique_ptr<pcpp::IFileReaderDevice>(pcpp::IFileReaderDevice::getReader(pcap));
+    REQUIRE(reader->open());
+    size_t count = 0;
+    pcpp::RawPacket raw;
+    while (reader->getNextPacket(raw)) {
+        pcpp::Packet packet(&raw);
+        if (packet.isPacketOfType(pcpp::UDP)) {
+            ++count;
+        }
+    }
+    return count;
 }
 }
 
@@ -420,4 +577,265 @@ TEST_CASE("ipfix with options set does not cause packet errors", "[flow][netflow
     nlohmann::json j;
     stream.info_json(j);
     CHECK(j["flow"]["packet_errors"] == 0);
+}
+
+TEST_CASE("IPFIX records with a variable-length field decode every record and the fields after it", "[flow][netflow][ipfix]")
+{
+    // ipfix_variable_length.pcap carries each packet of dns_udp_mixed_rcode.pcap as one record: its addresses, the
+    // whole frame as a variable-length dataLinkFrameSection, then its ports, protocol and IP length. The 353-byte
+    // frame is sent with the 3-byte length form
+    struct Packet {
+        std::string src, dst;
+        uint16_t src_port, dst_port;
+        uint32_t octets;
+    };
+    std::vector<Packet> packets;
+    {
+        auto reader = std::unique_ptr<pcpp::IFileReaderDevice>(pcpp::IFileReaderDevice::getReader("tests/fixtures/dns_udp_mixed_rcode.pcap"));
+        REQUIRE(reader->open());
+        pcpp::RawPacket raw;
+        while (reader->getNextPacket(raw)) {
+            pcpp::Packet packet(&raw);
+            auto ip = packet.getLayerOfType<pcpp::IPv4Layer>();
+            auto udp = packet.getLayerOfType<pcpp::UdpLayer>();
+            REQUIRE(ip);
+            REQUIRE(udp);
+            packets.push_back({ip->getSrcIPv4Address().toString(), ip->getDstIPv4Address().toString(), udp->getSrcPort(), udp->getDstPort(), be16toh(ip->getIPv4Header()->totalLength)});
+        }
+    }
+    REQUIRE(packets.size() == 24);
+
+    FlowInputStream stream{"ipfix-variable-length"};
+    stream.config_set("pcap_file", "tests/fixtures/ipfix_variable_length.pcap");
+    stream.config_set("flow_type", "ipfix");
+    std::vector<NFSample::Flows> flows;
+    auto proxy = static_cast<FlowInputEventProxy *>(stream.add_event_proxy(visor::Configurable()));
+    // a pcap_file stream delivers its samples on this thread, before start() returns
+    proxy->netflow_signal.connect([&flows](const std::string &, const NFSample &sample, std::size_t) {
+        flows.insert(flows.end(), sample.flows.begin(), sample.flows.end());
+    });
+    CHECK_NOTHROW(stream.start());
+    CHECK_NOTHROW(stream.stop());
+
+    nlohmann::json j;
+    stream.info_json(j);
+    CHECK(j["flow"]["packet_errors"] == 0);
+    REQUIRE(flows.size() == packets.size());
+    for (size_t i = 0; i < packets.size(); ++i) {
+        INFO("record " << i);
+        CHECK_FALSE(flows[i].is_ipv6);
+        CHECK(pcpp::IPv4Address(flows[i].src_ip.data()).toString() == packets[i].src);
+        CHECK(pcpp::IPv4Address(flows[i].dst_ip.data()).toString() == packets[i].dst);
+        CHECK(flows[i].src_port == packets[i].src_port);
+        CHECK(flows[i].dst_port == packets[i].dst_port);
+        CHECK(flows[i].protocol == 17);
+        CHECK(flows[i].flow_octets == packets[i].octets);
+        CHECK(flows[i].flow_packets == 1);
+        CHECK(flows[i].if_index_in == 1);
+        CHECK(flows[i].if_index_out == 2);
+    }
+}
+
+TEST_CASE("an IPFIX set that ends in padding after a record with a variable-length field holds one record", "[flow][netflow][ipfix]")
+{
+    // RFC 7011 section 3.3.1: a set may end in padding shorter than the shortest record its template allows
+    std::vector<uint8_t> body{192, 0, 2, 1, 10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0};
+    NFSample sample;
+    REQUIRE(decode_ipfix({{SOURCE_IPV4_ADDRESS, 4}, {DATA_LINK_FRAME_SECTION, VARIABLE_LENGTH}}, body, "ipfix-padding", sample));
+    REQUIRE(sample.flows.size() == 1);
+    CHECK(pcpp::IPv4Address(sample.flows[0].src_ip.data()).toString() == "192.0.2.1");
+}
+
+TEST_CASE("an IPFIX datagram whose variable-length field runs past the end of its set is refused", "[flow][netflow][ipfix]")
+{
+    NFSample sample;
+    SECTION("a 1-byte length")
+    {
+        // the field says 200 bytes, and 10 follow
+        std::vector<uint8_t> body{192, 0, 2, 1, 200, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        CHECK_FALSE(decode_ipfix({{SOURCE_IPV4_ADDRESS, 4}, {DATA_LINK_FRAME_SECTION, VARIABLE_LENGTH}}, body, "ipfix-overrun-1", sample));
+    }
+    SECTION("a 3-byte length")
+    {
+        // the field says 300 bytes, and 10 follow
+        std::vector<uint8_t> body{192, 0, 2, 1, 255, 1, 44, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        CHECK_FALSE(decode_ipfix({{SOURCE_IPV4_ADDRESS, 4}, {DATA_LINK_FRAME_SECTION, VARIABLE_LENGTH}}, body, "ipfix-overrun-3", sample));
+    }
+    SECTION("a 3-byte length cut off by the end of the set")
+    {
+        std::vector<uint8_t> body{192, 0, 2, 1, 255, 1};
+        CHECK_FALSE(decode_ipfix({{SOURCE_IPV4_ADDRESS, 4}, {DATA_LINK_FRAME_SECTION, VARIABLE_LENGTH}}, body, "ipfix-overrun-cut", sample));
+    }
+    SECTION("a length byte cut off by the end of the set")
+    {
+        // the first field takes the rest of the set, so the second field's length is missing
+        std::vector<uint8_t> body{5, 1, 2, 3, 4, 5};
+        CHECK_FALSE(decode_ipfix({{DATA_LINK_FRAME_SECTION, VARIABLE_LENGTH}, {DATA_LINK_FRAME_SECTION, VARIABLE_LENGTH}}, body, "ipfix-overrun-length", sample));
+    }
+}
+
+TEST_CASE("an IPFIX data set whose template has only zero-length fields is refused", "[flow][netflow][ipfix]")
+{
+    // its records take no bytes and carry nothing. Without the check, the decoder divides by zero: x86 traps, and arm64
+    // gives 0 records, so only x86 catches a regression
+    NFSample sample;
+    CHECK_FALSE(decode_ipfix({{SOURCE_IPV4_ADDRESS, 0}}, {192, 0, 2, 1}, "ipfix-zero-length", sample));
+}
+
+TEST_CASE("an IPFIX set of a template with only variable-length fields ends with its shortest record", "[flow][netflow][ipfix]")
+{
+    // the second record is only its length byte, 0: the shortest record this template allows, not padding
+    std::vector<uint8_t> body{3, 1, 2, 3, 0};
+    NFSample sample;
+    REQUIRE(decode_ipfix({{DATA_LINK_FRAME_SECTION, VARIABLE_LENGTH}}, body, "ipfix-shortest-record", sample));
+    CHECK(sample.flows.size() == 2);
+}
+
+TEST_CASE("an IPFIX record decodes a known element sent with a variable length", "[flow][netflow][ipfix]")
+{
+    std::vector<std::pair<uint16_t, uint16_t>> fields{{SOURCE_IPV4_ADDRESS, VARIABLE_LENGTH}, {SOURCE_TRANSPORT_PORT, VARIABLE_LENGTH}, {OCTET_DELTA_COUNT, VARIABLE_LENGTH}};
+    std::vector<uint8_t> body;
+    std::string listener;
+    SECTION("with 1-byte lengths")
+    {
+        body = {4, 192, 0, 2, 1, 2, 0x12, 0x34, 8, 0, 0, 0, 0, 0, 0, 1, 0};
+        listener = "ipfix-known-variable-1";
+    }
+    SECTION("with a short length in the 3-byte form, which RFC 7011 section 7 allows")
+    {
+        body = {255, 0, 4, 192, 0, 2, 1, 2, 0x12, 0x34, 8, 0, 0, 0, 0, 0, 0, 1, 0};
+        listener = "ipfix-known-variable-3";
+    }
+    NFSample sample;
+    REQUIRE(decode_ipfix(fields, body, listener, sample));
+    REQUIRE(sample.flows.size() == 1);
+    CHECK(pcpp::IPv4Address(sample.flows[0].src_ip.data()).toString() == "192.0.2.1");
+    CHECK(sample.flows[0].src_port == 0x1234);
+    CHECK(sample.flows[0].flow_octets == 256);
+}
+
+TEST_CASE("an IPFIX record does not read a zero-length ipVersion field", "[flow][netflow][ipfix]")
+{
+    // the empty field ends the set, so its first byte would be the one after the set
+    NFSample sample;
+    REQUIRE(decode_ipfix({{PROTOCOL_IDENTIFIER, 1}, {IP_VERSION, 0}}, {17}, "ipfix-empty-ip-version", sample));
+    REQUIRE(sample.flows.size() == 1);
+    CHECK(sample.flows[0].protocol == 17);
+    CHECK_FALSE(sample.flows[0].is_ipv6);
+}
+
+TEST_CASE("a NetFlow v9 record does not read a zero-length ipVersion field", "[flow][netflow]")
+{
+    // the empty field ends the datagram, so its first byte would be the one after it
+    auto template_set = flow_set(0, template_record(256, {{PROTOCOL_IDENTIFIER, 1}, {IP_VERSION, 0}}));
+    NFSample sample;
+    REQUIRE(decode_datagram(netflow_v9_message(2, concatenate({template_set, flow_set(256, {17})})), "netflow-v9-empty-ip-version", sample));
+    REQUIRE(sample.flows.size() == 1);
+    CHECK(sample.flows[0].protocol == 17);
+    CHECK_FALSE(sample.flows[0].is_ipv6);
+}
+
+TEST_CASE("a datagram too short for a NetFlow header is refused", "[flow][netflow][ipfix]")
+{
+    for (size_t size = 0; size < 4; ++size) {
+        INFO(size << " bytes");
+        Bytes datagram{0, 10, 0, 0};
+        datagram.resize(size);
+        NFSample sample;
+        CHECK_FALSE(decode_datagram(datagram, "netflow-short-" + std::to_string(size), sample));
+    }
+}
+
+TEST_CASE("a NetFlow v9 or IPFIX datagram with 1 to 3 bytes after its last set is refused", "[flow][netflow][ipfix]")
+{
+    // too few bytes for another set's header: the datagram is cut off
+    for (size_t extra = 1; extra < 4; ++extra) {
+        INFO(extra << " bytes");
+        Bytes trailer(extra, 0);
+        NFSample sample;
+        CHECK_FALSE(decode_datagram(concatenate({ipfix_message(flow_set(2, template_record(256, {{SOURCE_IPV4_ADDRESS, 4}}))), trailer}), "ipfix-trailer-" + std::to_string(extra), sample));
+        CHECK_FALSE(decode_datagram(concatenate({netflow_v9_message(1, flow_set(0, template_record(256, {{SOURCE_IPV4_ADDRESS, 4}}))), trailer}), "netflow-v9-trailer-" + std::to_string(extra), sample));
+    }
+}
+
+TEST_CASE("a NetFlow v9 or IPFIX template set that ends in zero padding is read", "[flow][netflow][ipfix]")
+{
+    // RFC 7011 section 3.3.1: padding is zero bytes, shorter than any record the set could hold
+    auto template_set = [](uint16_t id) { return flow_set(id, concatenate({template_record(256, {{SOURCE_IPV4_ADDRESS, 4}}), Bytes{0, 0}})); };
+    Bytes data_set = flow_set(256, {192, 0, 2, 1});
+    NFSample sample;
+    SECTION("IPFIX, with a data set after it")
+    {
+        REQUIRE(decode_datagram(ipfix_message(concatenate({template_set(2), data_set})), "ipfix-template-padding", sample));
+    }
+    SECTION("IPFIX, at the end of the message")
+    {
+        REQUIRE(decode_datagram(ipfix_message(template_set(2)), "ipfix-template-padding-end", sample));
+        REQUIRE(decode_datagram(ipfix_message(data_set), "ipfix-template-padding-end", sample));
+    }
+    SECTION("NetFlow v9, with a data flowset after it")
+    {
+        REQUIRE(decode_datagram(netflow_v9_message(2, concatenate({template_set(0), data_set})), "netflow-v9-template-padding", sample));
+    }
+    SECTION("NetFlow v9, at the end of the datagram")
+    {
+        REQUIRE(decode_datagram(netflow_v9_message(1, template_set(0)), "netflow-v9-template-padding-end", sample));
+        REQUIRE(decode_datagram(netflow_v9_message(1, data_set), "netflow-v9-template-padding-end", sample));
+    }
+    REQUIRE(sample.flows.size() == 1);
+    CHECK(pcpp::IPv4Address(sample.flows[0].src_ip.data()).toString() == "192.0.2.1");
+}
+
+TEST_CASE("a NetFlow v9 or IPFIX template set that ends in bytes other than zero padding is refused", "[flow][netflow][ipfix]")
+{
+    auto template_set = [](uint16_t id) { return flow_set(id, concatenate({template_record(256, {{SOURCE_IPV4_ADDRESS, 4}}), Bytes{0, 1}})); };
+    NFSample sample;
+    CHECK_FALSE(decode_datagram(ipfix_message(template_set(2)), "ipfix-template-not-padding", sample));
+    CHECK_FALSE(decode_datagram(netflow_v9_message(1, template_set(0)), "netflow-v9-template-not-padding", sample));
+}
+
+TEST_CASE("a NetFlow v9 or IPFIX template whose field list is cut off by the end of its set is refused", "[flow][netflow][ipfix]")
+{
+    // the template says two fields, and the set ends 2 bytes into the second
+    auto record = template_record(256, {{SOURCE_IPV4_ADDRESS, 4}, {SOURCE_TRANSPORT_PORT, 2}});
+    record.resize(record.size() - 2);
+    NFSample sample;
+    CHECK_FALSE(decode_datagram(ipfix_message(flow_set(2, record)), "ipfix-template-cut", sample));
+    CHECK_FALSE(decode_datagram(netflow_v9_message(1, flow_set(0, record)), "netflow-v9-template-cut", sample));
+}
+
+TEST_CASE("a NetFlow v9 data flowset whose template has only zero-length fields is refused", "[flow][netflow]")
+{
+    // its records take no bytes and carry nothing. Without the check, the decoder divides by zero: x86 traps, and arm64
+    // gives 0 records, so only x86 catches a regression
+    NFSample sample;
+    CHECK_FALSE(decode_datagram(netflow_v9_message(2,concatenate({flow_set(0, template_record(256, {{SOURCE_IPV4_ADDRESS, 0}})), flow_set(256, {192, 0, 2, 1})})), "netflow-v9-zero-length", sample));
+}
+
+TEST_CASE("a flow input replaying a capture counts each datagram it refuses in packet_errors", "[flow][netflow][sflow][file]")
+{
+    // each capture is read as the other kind of flow, so every datagram in it is refused
+    std::string capture, flow_type;
+    SECTION("sFlow read as NetFlow")
+    {
+        capture = "tests/fixtures/sflow_keyed.pcap";
+        flow_type = "netflow";
+    }
+    SECTION("NetFlow read as sFlow")
+    {
+        capture = "tests/fixtures/nf5.pcap";
+        flow_type = "sflow";
+    }
+    auto datagrams = udp_datagrams(capture);
+    REQUIRE(datagrams > 0);
+
+    FlowInputStream stream{"flow-refused-" + flow_type};
+    stream.config_set("pcap_file", capture);
+    stream.config_set("flow_type", flow_type);
+    CHECK_NOTHROW(stream.start());
+    CHECK_NOTHROW(stream.stop());
+
+    nlohmann::json j;
+    stream.info_json(j);
+    CHECK(j["flow"]["packet_errors"] == datagrams);
 }
