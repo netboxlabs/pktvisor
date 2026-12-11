@@ -80,7 +80,7 @@ typedef std::unordered_map<std::string, DeviceEnrich> EnrichData;
 struct FlowData {
     bool is_ipv6;
     FLOW_IP_PROTOCOL l4;
-    size_t payload_size;
+    uint64_t payload_size;
     uint64_t packets;
     uint8_t tos;
     pcpp::IPv4Address ipv4_in;

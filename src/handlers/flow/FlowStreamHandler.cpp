@@ -416,7 +416,7 @@ void FlowStreamHandler::process_sflow_cb(const SFSample &payload, [[maybe_unused
         flow.sampling_rate = sample.meanSkipCount;
         if (_sample_rate_scaling) {
             flow.packets = sample.meanSkipCount;
-            flow.payload_size = static_cast<size_t>(sample.meanSkipCount) * sample.sampledPacketSize;
+            flow.payload_size = static_cast<uint64_t>(sample.meanSkipCount) * sample.sampledPacketSize;
         } else {
             flow.packets = 1;
             flow.payload_size = sample.sampledPacketSize;

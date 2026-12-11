@@ -11,6 +11,7 @@
 #include <pcapplusplus/UdpLayer.h>
 #include <set>
 #include <sstream>
+#include <type_traits>
 #include <uv.h>
 #include <variant>
 
@@ -1470,6 +1471,9 @@ TEST_CASE("two IPv4-mapped spellings of one device give it the name and sample_r
 
 TEST_CASE("scaled NetFlow counts stop at the largest 64-bit count", "[netflow][flow][sampling]")
 {
+    // size_t is 32 bits on a 32-bit build, where a scaled count would wrap
+    static_assert(std::is_same_v<decltype(FlowData::packets), uint64_t>);
+    static_assert(std::is_same_v<decltype(FlowData::payload_size), uint64_t>);
     FlowInputStream stream{"netflow-test"};
     stream.config_set("flow_type", "netflow");
     visor::Config c;
