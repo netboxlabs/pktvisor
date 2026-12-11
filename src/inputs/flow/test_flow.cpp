@@ -20,6 +20,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
+#include <memory>
 #include <mutex>
 #include <pcapplusplus/IPv4Layer.h>
 #include <pcapplusplus/Packet.h>
@@ -147,32 +149,95 @@ private:
 #endif
 };
 
-// Decodes an IPFIX message from observation domain 1 that carries template 256 of the given (information element,
-// length) fields, then one data set of that template with the given body. The message ends where the data set ends,
-// just before memory that can't be read. listener keeps the template apart from other tests' templates
-bool decode_ipfix(const std::vector<std::pair<uint16_t, uint16_t>> &fields, const std::vector<uint8_t> &data_set_body, const std::string &listener, NFSample &sample)
+using Fields = std::vector<std::pair<uint16_t, uint16_t>>;
+using Bytes = std::vector<uint8_t>;
+
+// A template record, the same in NetFlow v9 and IPFIX: its id, then its (field type, length) pairs
+Bytes template_record(uint16_t id, const Fields &fields)
 {
-    std::vector<uint8_t> message{0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}; // its length is set below
-    append_16(message, 2);
-    append_16(message, 8 + 4 * fields.size());
-    append_16(message, 256);
-    append_16(message, fields.size());
-    for (auto [element, length] : fields) {
-        append_16(message, element);
-        append_16(message, length);
+    Bytes record;
+    append_16(record, id);
+    append_16(record, fields.size());
+    for (auto [type, length] : fields) {
+        append_16(record, type);
+        append_16(record, length);
     }
-    append_16(message, 256);
-    append_16(message, 4 + data_set_body.size());
-    message.insert(message.end(), data_set_body.begin(), data_set_body.end());
+    return record;
+}
+
+// A NetFlow v9 flowset or an IPFIX set: its id, its length, then the body
+Bytes flow_set(uint16_t id, const Bytes &body)
+{
+    Bytes bytes;
+    append_16(bytes, id);
+    append_16(bytes, 4 + body.size());
+    bytes.insert(bytes.end(), body.begin(), body.end());
+    return bytes;
+}
+
+Bytes concatenate(std::initializer_list<Bytes> parts)
+{
+    Bytes bytes;
+    for (const auto &part : parts) {
+        bytes.insert(bytes.end(), part.begin(), part.end());
+    }
+    return bytes;
+}
+
+// An IPFIX message from observation domain 1, then the given bytes
+Bytes ipfix_message(const Bytes &sets)
+{
+    Bytes message{0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    message.insert(message.end(), sets.begin(), sets.end());
     message[2] = static_cast<uint8_t>(message.size() >> 8);
     message[3] = static_cast<uint8_t>(message.size());
-    GuardedBytes guarded(message);
+    return message;
+}
+
+// A NetFlow v9 datagram from source 1 that declares the given number of records, then the given bytes
+Bytes netflow_v9_message(uint16_t records, const Bytes &flowsets)
+{
+    Bytes message{0, 9};
+    append_16(message, records);
+    message.insert(message.end(), {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1});
+    message.insert(message.end(), flowsets.begin(), flowsets.end());
+    return message;
+}
+
+// Decodes a datagram that ends just before memory that can't be read. listener keeps its templates apart from other
+// tests' templates
+bool decode_datagram(const Bytes &datagram, const std::string &listener, NFSample &sample)
+{
+    GuardedBytes guarded(datagram);
     sample.raw_sample = guarded.data();
-    sample.raw_sample_len = static_cast<uint32_t>(message.size());
+    sample.raw_sample_len = static_cast<uint32_t>(datagram.size());
     sample.listener_id = listener;
     auto decoded = process_netflow_packet(&sample);
     sample.raw_sample = nullptr;
     return decoded;
+}
+
+// Decodes an IPFIX message that carries template 256 of the given (information element, length) fields, then one data
+// set of that template with the given body. The message ends where the data set ends
+bool decode_ipfix(const Fields &fields, const Bytes &data_set_body, const std::string &listener, NFSample &sample)
+{
+    return decode_datagram(ipfix_message(concatenate({flow_set(2, template_record(256, fields)), flow_set(256, data_set_body)})), listener, sample);
+}
+
+// The number of UDP datagrams in a capture
+size_t udp_datagrams(const std::string &pcap)
+{
+    auto reader = std::unique_ptr<pcpp::IFileReaderDevice>(pcpp::IFileReaderDevice::getReader(pcap));
+    REQUIRE(reader->open());
+    size_t count = 0;
+    pcpp::RawPacket raw;
+    while (reader->getNextPacket(raw)) {
+        pcpp::Packet packet(&raw);
+        if (packet.isPacketOfType(pcpp::UDP)) {
+            ++count;
+        }
+    }
+    return count;
 }
 }
 
@@ -552,7 +617,9 @@ TEST_CASE("IPFIX records with a variable-length field decode every record and th
     CHECK_NOTHROW(stream.start());
     CHECK_NOTHROW(stream.stop());
 
-    // a refused datagram would leave its records out
+    nlohmann::json j;
+    stream.info_json(j);
+    CHECK(j["flow"]["packet_errors"] == 0);
     REQUIRE(flows.size() == packets.size());
     for (size_t i = 0; i < packets.size(); ++i) {
         INFO("record " << i);
@@ -609,7 +676,8 @@ TEST_CASE("an IPFIX datagram whose variable-length field runs past the end of it
 
 TEST_CASE("an IPFIX data set whose template has only zero-length fields is refused", "[flow][netflow][ipfix]")
 {
-    // its records take no bytes and carry nothing
+    // its records take no bytes and carry nothing. Without the check, the decoder divides by zero: x86 traps, and arm64
+    // gives 0 records, so only x86 catches a regression
     NFSample sample;
     CHECK_FALSE(decode_ipfix({{SOURCE_IPV4_ADDRESS, 0}}, {192, 0, 2, 1}, "ipfix-zero-length", sample));
 }
@@ -654,4 +722,120 @@ TEST_CASE("an IPFIX record does not read a zero-length ipVersion field", "[flow]
     REQUIRE(sample.flows.size() == 1);
     CHECK(sample.flows[0].protocol == 17);
     CHECK_FALSE(sample.flows[0].is_ipv6);
+}
+
+TEST_CASE("a NetFlow v9 record does not read a zero-length ipVersion field", "[flow][netflow]")
+{
+    // the empty field ends the datagram, so its first byte would be the one after it
+    auto template_set = flow_set(0, template_record(256, {{PROTOCOL_IDENTIFIER, 1}, {IP_VERSION, 0}}));
+    NFSample sample;
+    REQUIRE(decode_datagram(netflow_v9_message(2, concatenate({template_set, flow_set(256, {17})})), "netflow-v9-empty-ip-version", sample));
+    REQUIRE(sample.flows.size() == 1);
+    CHECK(sample.flows[0].protocol == 17);
+    CHECK_FALSE(sample.flows[0].is_ipv6);
+}
+
+TEST_CASE("a datagram too short for a NetFlow header is refused", "[flow][netflow][ipfix]")
+{
+    for (size_t size = 0; size < 4; ++size) {
+        INFO(size << " bytes");
+        Bytes datagram{0, 10, 0, 0};
+        datagram.resize(size);
+        NFSample sample;
+        CHECK_FALSE(decode_datagram(datagram, "netflow-short-" + std::to_string(size), sample));
+    }
+}
+
+TEST_CASE("a NetFlow v9 or IPFIX datagram with 1 to 3 bytes after its last set is refused", "[flow][netflow][ipfix]")
+{
+    // too few bytes for another set's header: the datagram is cut off
+    for (size_t extra = 1; extra < 4; ++extra) {
+        INFO(extra << " bytes");
+        Bytes trailer(extra, 0);
+        NFSample sample;
+        CHECK_FALSE(decode_datagram(concatenate({ipfix_message(flow_set(2, template_record(256, {{SOURCE_IPV4_ADDRESS, 4}}))), trailer}), "ipfix-trailer-" + std::to_string(extra), sample));
+        CHECK_FALSE(decode_datagram(concatenate({netflow_v9_message(1, flow_set(0, template_record(256, {{SOURCE_IPV4_ADDRESS, 4}}))), trailer}), "netflow-v9-trailer-" + std::to_string(extra), sample));
+    }
+}
+
+TEST_CASE("a NetFlow v9 or IPFIX template set that ends in zero padding is read", "[flow][netflow][ipfix]")
+{
+    // RFC 7011 section 3.3.1: padding is zero bytes, shorter than any record the set could hold
+    auto template_set = [](uint16_t id) { return flow_set(id, concatenate({template_record(256, {{SOURCE_IPV4_ADDRESS, 4}}), Bytes{0, 0}})); };
+    Bytes data_set = flow_set(256, {192, 0, 2, 1});
+    NFSample sample;
+    SECTION("IPFIX, with a data set after it")
+    {
+        REQUIRE(decode_datagram(ipfix_message(concatenate({template_set(2), data_set})), "ipfix-template-padding", sample));
+    }
+    SECTION("IPFIX, at the end of the message")
+    {
+        REQUIRE(decode_datagram(ipfix_message(template_set(2)), "ipfix-template-padding-end", sample));
+        REQUIRE(decode_datagram(ipfix_message(data_set), "ipfix-template-padding-end", sample));
+    }
+    SECTION("NetFlow v9, with a data flowset after it")
+    {
+        REQUIRE(decode_datagram(netflow_v9_message(2, concatenate({template_set(0), data_set})), "netflow-v9-template-padding", sample));
+    }
+    SECTION("NetFlow v9, at the end of the datagram")
+    {
+        REQUIRE(decode_datagram(netflow_v9_message(1, template_set(0)), "netflow-v9-template-padding-end", sample));
+        REQUIRE(decode_datagram(netflow_v9_message(1, data_set), "netflow-v9-template-padding-end", sample));
+    }
+    REQUIRE(sample.flows.size() == 1);
+    CHECK(pcpp::IPv4Address(sample.flows[0].src_ip.data()).toString() == "192.0.2.1");
+}
+
+TEST_CASE("a NetFlow v9 or IPFIX template set that ends in bytes other than zero padding is refused", "[flow][netflow][ipfix]")
+{
+    auto template_set = [](uint16_t id) { return flow_set(id, concatenate({template_record(256, {{SOURCE_IPV4_ADDRESS, 4}}), Bytes{0, 1}})); };
+    NFSample sample;
+    CHECK_FALSE(decode_datagram(ipfix_message(template_set(2)), "ipfix-template-not-padding", sample));
+    CHECK_FALSE(decode_datagram(netflow_v9_message(1, template_set(0)), "netflow-v9-template-not-padding", sample));
+}
+
+TEST_CASE("a NetFlow v9 or IPFIX template whose field list is cut off by the end of its set is refused", "[flow][netflow][ipfix]")
+{
+    // the template says two fields, and the set ends 2 bytes into the second
+    auto record = template_record(256, {{SOURCE_IPV4_ADDRESS, 4}, {SOURCE_TRANSPORT_PORT, 2}});
+    record.resize(record.size() - 2);
+    NFSample sample;
+    CHECK_FALSE(decode_datagram(ipfix_message(flow_set(2, record)), "ipfix-template-cut", sample));
+    CHECK_FALSE(decode_datagram(netflow_v9_message(1, flow_set(0, record)), "netflow-v9-template-cut", sample));
+}
+
+TEST_CASE("a NetFlow v9 data flowset whose template has only zero-length fields is refused", "[flow][netflow]")
+{
+    // its records take no bytes and carry nothing. Without the check, the decoder divides by zero: x86 traps, and arm64
+    // gives 0 records, so only x86 catches a regression
+    NFSample sample;
+    CHECK_FALSE(decode_datagram(netflow_v9_message(2,concatenate({flow_set(0, template_record(256, {{SOURCE_IPV4_ADDRESS, 0}})), flow_set(256, {192, 0, 2, 1})})), "netflow-v9-zero-length", sample));
+}
+
+TEST_CASE("a flow input replaying a capture counts each datagram it refuses in packet_errors", "[flow][netflow][sflow][file]")
+{
+    // each capture is read as the other kind of flow, so every datagram in it is refused
+    std::string capture, flow_type;
+    SECTION("sFlow read as NetFlow")
+    {
+        capture = "tests/fixtures/sflow_keyed.pcap";
+        flow_type = "netflow";
+    }
+    SECTION("NetFlow read as sFlow")
+    {
+        capture = "tests/fixtures/nf5.pcap";
+        flow_type = "sflow";
+    }
+    auto datagrams = udp_datagrams(capture);
+    REQUIRE(datagrams > 0);
+
+    FlowInputStream stream{"flow-refused-" + flow_type};
+    stream.config_set("pcap_file", capture);
+    stream.config_set("flow_type", flow_type);
+    CHECK_NOTHROW(stream.start());
+    CHECK_NOTHROW(stream.stop());
+
+    nlohmann::json j;
+    stream.info_json(j);
+    CHECK(j["flow"]["packet_errors"] == datagrams);
 }

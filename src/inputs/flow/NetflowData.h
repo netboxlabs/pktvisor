@@ -283,6 +283,19 @@ static bool process_netflow_v7(NFSample *sample)
     return true;
 }
 
+/* Whether the bytes left at the end of a template set are padding: zero bytes, too few for another record's header.
+ * RFC 7011 section 3.3.1 allows padding in an IPFIX set. RFC 3954 defines none in a v9 Template FlowSet, and zero
+ * padding is taken there too. Fewer bytes that are not zero are a cut-off record */
+static inline bool nf_template_set_padding(const uint8_t *data, size_t length)
+{
+    for (size_t i = 0; i < length; i++) {
+        if (data[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static inline void be_copy(uint8_t *data, uint8_t *target, uint32_t target_length, uint32_t rec_length)
 {
     if (target_length < rec_length) {
@@ -333,6 +346,12 @@ static bool process_netflow_v9_template(uint8_t *pkt, size_t len, const std::str
     std::vector<std::pair<uint16_t, peer_nf9_template>> pending;
 
     for (offset = sizeof(*template_header); offset < len;) {
+        if (len - offset < sizeof(*tmplh)) {
+            if (!nf_template_set_padding(pkt + offset, len - offset)) {
+                return false;
+            }
+            break;
+        }
         tmplh = reinterpret_cast<struct NF9_TEMPLATE_FLOWSET_HEADER *>(pkt + offset);
 
         template_id = be16toh(tmplh->template_id);
@@ -342,7 +361,7 @@ static bool process_netflow_v9_template(uint8_t *pkt, size_t len, const std::str
         total_size = 0;
         std::vector<peer_nf9_record> template_recs;
         for (i = 0; i < count; i++) {
-            if (offset >= len) {
+            if (len - offset < sizeof(*tmplr)) {
                 return false;
             }
 
@@ -524,7 +543,7 @@ static void nf9_rec_to_flow(NFSample::Flows *flow, struct peer_nf9_record *rec, 
         V9_FIELD(NF9_IPV6_NEXT_HOP, &flow->nexthop_ip, sizeof(flow->nexthop_ip));
 
     case NF9_IP_PROTOCOL_VERSION:
-        if (*data == 6) {
+        if (rec->len > 0 && *data == 6) {
             flow->is_ipv6 = true;
         }
         break;
@@ -557,8 +576,9 @@ static bool process_netflow_v9_data(std::vector<NFSample::Flows> *flows, uint8_t
         return false;
     }
 
+    /* Records that take no bytes carry nothing, and total_len divides below */
     auto nf9_template = iter->second;
-    if (nf9_template.records.empty()) {
+    if (nf9_template.records.empty() || nf9_template.total_len == 0) {
         return false;
     }
 
@@ -622,6 +642,12 @@ static bool process_netflow_v9(NFSample *sample)
     for (i = 0;; i++) {
         /* Make sure we don't run off the end of the flow */
         if (offset >= sample->raw_sample_len) {
+            break;
+        }
+
+        /* Fewer bytes than a FlowSet header: the datagram is cut off */
+        if (sample->raw_sample_len - offset < sizeof(*flowset)) {
+            truncated = true;
             break;
         }
 
@@ -875,6 +901,12 @@ static bool process_netflow_v10_template(uint8_t *pkt, size_t len, const std::st
     std::vector<std::pair<uint16_t, peer_nf10_template>> pending;
 
     for (offset = sizeof(*template_header); offset < len;) {
+        if (len - offset < sizeof(*tmplh)) {
+            if (!nf_template_set_padding(pkt + offset, len - offset)) {
+                return false;
+            }
+            break;
+        }
         tmplh = reinterpret_cast<struct NF10_TEMPLATE_FLOWSET_HEADER *>(pkt + offset);
 
         template_id = be16toh(tmplh->template_id);
@@ -884,7 +916,7 @@ static bool process_netflow_v10_template(uint8_t *pkt, size_t len, const std::st
         total_size = 0;
         std::vector<peer_nf10_record> template_recs;
         for (i = 0; i < count; i++) {
-            if (offset >= len) {
+            if (len - offset < sizeof(*tmplr)) {
                 return false;
             }
 
@@ -1095,6 +1127,12 @@ static bool process_netflow_v10(NFSample *sample)
             break;
         }
 
+        /* Fewer bytes than a Set header: the message is cut off */
+        if (sample->raw_sample_len - offset < sizeof(*flowset)) {
+            truncated = true;
+            break;
+        }
+
         flowset = reinterpret_cast<struct NF10_FLOWSET_HEADER_COMMON *>(sample->raw_sample + offset);
         flowset_id = be16toh(flowset->flowset_id);
         flowset_len = be16toh(flowset->length);
@@ -1188,6 +1226,9 @@ static bool process_netflow_v10(NFSample *sample)
 static bool process_netflow_packet(NFSample *sample)
 {
     struct NF_HEADER_COMMON *hdr = reinterpret_cast<struct NF_HEADER_COMMON *>(sample->raw_sample);
+    if (sample->raw_sample_len < sizeof(*hdr)) {
+        return false;
+    }
 
     sample->version = be16toh(hdr->version);
     sample->nflows = be16toh(hdr->flows);

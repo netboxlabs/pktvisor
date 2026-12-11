@@ -109,6 +109,8 @@ void FlowInputStream::_read_from_pcap_file()
                         static_cast<FlowInputEventProxy *>(proxy.get())->sflow_cb(sample, rawPacket.getRawDataLen());
                     }
                 } catch (const std::exception &e) {
+                    // counted as the UDP listener counts it
+                    ++_error_count;
                     _logger->error(e.what());
                 }
             }
@@ -138,6 +140,7 @@ void FlowInputStream::_read_from_pcap_file()
                         static_cast<FlowInputEventProxy *>(proxy.get())->netflow_cb(sample.exporter_ip, sample, rawPacket.getRawDataLen());
                     }
                 } else {
+                    ++_error_count;
                     _logger->error("invalid netflow or ipfix packet");
                 }
             }
