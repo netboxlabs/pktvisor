@@ -2,7 +2,7 @@ attrs==21.4.0
 behave==1.2.6
 behavex==1.5.11
 certifi==2026.10.19
-charset-normalizer==2.1.0
+charset-normalizer==2.1.1
 configobj==5.0.9
 csscompressor==0.9.5
 deepdiff==8.6.2
