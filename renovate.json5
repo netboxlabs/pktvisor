@@ -1,0 +1,88 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  // Inherit the org dependency-security standard (7-day window, strict
+  // filtering, CVE bypass). The central Renovate run reads this file; it is
+  // enrolled in netboxlabs/renovate config.js.
+  extends: [
+    'github>netboxlabs/renovate',
+    'config:recommended',
+    'helpers:pinGitHubActionDigests',
+    ':dependencyDashboard',
+    ':semanticCommits',
+  ],
+  baseBranchPatterns: ['develop'],
+  labels: ['dependencies'],
+  rangeStrategy: 'bump',
+  postUpdateOptions: ['gomodTidy'],
+  // Nothing automerges: pktvisor is a C++ daemon, and a Conan or base-image bump
+  // can pass CI and still change what ships, so a person reviews each PR.
+  semanticCommitType: 'chore',
+  semanticCommitScope: 'deps',
+  prConcurrentLimit: 5,
+
+  packageRules: [
+    {
+      description: 'GitHub Actions: group non-major updates',
+      matchManagers: ['github-actions'],
+      matchUpdateTypes: ['minor', 'patch', 'pin', 'digest'],
+      groupName: 'github-actions non-major',
+      semanticCommitType: 'ci',
+      semanticCommitScope: 'deps',
+    },
+    {
+      description: 'GitHub Actions: majors get their own PR for review',
+      matchManagers: ['github-actions'],
+      matchUpdateTypes: ['major'],
+      groupName: null,
+      semanticCommitType: 'ci',
+      semanticCommitScope: 'deps',
+    },
+    {
+      description: 'Conan (C++) packages: group patch updates; minor and major get their own PR because they can change ABI or behaviour',
+      matchManagers: ['conan'],
+      matchUpdateTypes: ['patch'],
+      groupName: 'conan patch updates',
+      groupSlug: 'conan-patch',
+    },
+    {
+      // openssl, libcurl, libnghttp2 and libpcap are security-relevant and are
+      // linked into the shipped binary; keep their bumps individually visible.
+      description: 'Conan: never group the network and TLS libraries',
+      matchManagers: ['conan'],
+      matchPackageNames: ['openssl', 'libcurl', 'libnghttp2', 'libpcap'],
+      groupName: null,
+    },
+    {
+      description: 'Group non-major Go module updates for the helper module under golang/',
+      matchManagers: ['gomod'],
+      matchUpdateTypes: ['minor', 'patch', 'pin', 'digest'],
+      groupName: 'non-major Go dependencies',
+      groupSlug: 'non-major-go',
+    },
+    {
+      description: 'Group non-major Python test requirements (automated_tests/)',
+      matchManagers: ['pip_requirements'],
+      matchUpdateTypes: ['minor', 'patch'],
+      groupName: 'non-major Python test dependencies',
+      groupSlug: 'non-major-python',
+      semanticCommitType: 'test',
+      semanticCommitScope: 'deps',
+    },
+    {
+      description: 'Group non-major Docker updates (build images and Dockerfiles)',
+      matchManagers: ['dockerfile', 'docker-compose'],
+      matchUpdateTypes: ['minor', 'patch', 'pin', 'digest'],
+      groupName: 'non-major Docker dependencies',
+      groupSlug: 'non-major-docker',
+    },
+    {
+      description: 'Major updates: one PR per package',
+      matchUpdateTypes: ['major'],
+      groupName: null,
+    },
+  ],
+  vulnerabilityAlerts: {
+    labels: ['security'],
+    minimumReleaseAge: null,
+  },
+}
