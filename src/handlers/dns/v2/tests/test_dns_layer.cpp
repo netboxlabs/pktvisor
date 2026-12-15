@@ -5,6 +5,7 @@
 #include <catch2/otel_helpers.hpp>
 #include <bitset>
 #include <chrono>
+#include <ctime>
 #include <opentelemetry/proto/metrics/v1/metrics.pb.h>
 #include <sstream>
 #include <thread>
@@ -163,35 +164,48 @@ TEST_CASE("Parse DNS TCP connections the capture joined without their SYN", "[pc
 
 TEST_CASE("Parse DNS TCP tests with limit", "[pcap][ipv4][tcp][dns]")
 {
-    PcapInputStream stream{"pcap-test"};
-    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp.pcap");
-    stream.config_set("bpf", "");
-    stream.config_set<uint64_t>("tcp_packet_reassembly_cache_limit", 10);
+    // PcapPlusPlus ignores the later packets of a flow the cache limit closed until it purges the flow, by the wall clock
+    // in whole seconds from the stream's construction; then they open a new connection. No purge runs in a run that
+    // starts and ends in the same second, so a run that crosses a second is repeated.
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        auto started = std::time(nullptr);
 
-    visor::Config c;
-    auto stream_proxy = stream.add_event_proxy(c);
-    c.config_set<uint64_t>("num_periods", 1);
-    DnsStreamHandler dns_handler{"dns-test", stream_proxy, &c};
+        PcapInputStream stream{"pcap-test"};
+        stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp.pcap");
+        stream.config_set("bpf", "");
+        stream.config_set<uint64_t>("tcp_packet_reassembly_cache_limit", 10);
 
-    dns_handler.start();
-    stream.start();
-    dns_handler.stop();
-    stream.stop();
+        visor::Config c;
+        auto stream_proxy = stream.add_event_proxy(c);
+        c.config_set<uint64_t>("num_periods", 1);
+        DnsStreamHandler dns_handler{"dns-test", stream_proxy, &c};
 
-    auto counters = dns_handler.metrics()->bucket(0)->counters(TransactionDirection::unknown);
-    auto event_data = dns_handler.metrics()->bucket(0)->event_data_locked();
-    json j;
-    dns_handler.metrics()->bucket(0)->to_json(j);
+        dns_handler.start();
+        stream.start();
+        dns_handler.stop();
+        stream.stop();
 
-    CHECK(event_data.num_events->value() == 140);
-    CHECK(counters.TCP.value() == 70);
-    CHECK(counters.IPv4.value() == 70);
-    CHECK(counters.IPv6.value() == 0);
-    CHECK(counters.xacts.value() == 70);
-    CHECK(counters.timeout.value() == 0);
-    CHECK(counters.orphan.value() == 0);
-    CHECK(j["unknown"]["top_qname2_xacts"][0]["name"] == ".test.com");
-    CHECK(j["unknown"]["top_qname2_xacts"][0]["estimate"] == 70);
+        if (std::time(nullptr) != started) {
+            continue;
+        }
+
+        auto counters = dns_handler.metrics()->bucket(0)->counters(TransactionDirection::unknown);
+        auto event_data = dns_handler.metrics()->bucket(0)->event_data_locked();
+        json j;
+        dns_handler.metrics()->bucket(0)->to_json(j);
+
+        CHECK(event_data.num_events->value() == 140);
+        CHECK(counters.TCP.value() == 70);
+        CHECK(counters.IPv4.value() == 70);
+        CHECK(counters.IPv6.value() == 0);
+        CHECK(counters.xacts.value() == 70);
+        CHECK(counters.timeout.value() == 0);
+        CHECK(counters.orphan.value() == 0);
+        CHECK(j["unknown"]["top_qname2_xacts"][0]["name"] == ".test.com");
+        CHECK(j["unknown"]["top_qname2_xacts"][0]["estimate"] == 70);
+        return;
+    }
+    FAIL("every run crossed a second, so the counts depend on when PcapPlusPlus purged the flows the limit closed");
 }
 
 TEST_CASE("Parse DNS UDP IPv6 tests", "[pcap][ipv6][udp][dns]")
