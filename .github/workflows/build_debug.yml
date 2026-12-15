@@ -74,7 +74,7 @@ jobs:
         run: sed "s#^SF:${GITHUB_WORKSPACE}/#SF:#" build/coverage.info > build/coverage-relative.info
 
       - name: Codecov
-        uses: codecov/codecov-action@57e3a136b779b570ffcdbf80b3bdc90e7fab3de2 #v6.0.0
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6.0.2
         with:
           files: build/coverage-relative.info
           # Upload this report and nothing else. By default the Codecov CLI also runs gcov on every
@@ -86,7 +86,7 @@ jobs:
 
       - name: Report coverage to PR
         if: github.event_name == 'pull_request'
-        uses: zgosalvez/github-actions-report-lcov@7d72c57ce4bc101a4a0bf9d726b6c435abde8439 #v7.0.10
+        uses: zgosalvez/github-actions-report-lcov@2a73236a4b2d358e5a9e98f2bf91029b915bc484 # v7.2.4
         with:
           coverage-files: build/coverage-relative.info
           artifact-name: code-coverage-report
@@ -186,7 +186,7 @@ jobs:
           sed -i -e "s/CP_URL/$ESCAPED_REPLACE/g" docker/run.sh
 
       - name: Login to Docker Hub
-        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 #v4.1.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
