@@ -279,7 +279,7 @@ void PcapInputStream::tcp_message_ready(int8_t side, const pcpp::TcpStreamData &
     for (auto &proxy : _event_proxies) {
         dynamic_cast<PcapInputEventProxy *>(proxy.get())->tcp_message_ready_cb(side, tcpData, _packet_dir_cache);
     }
-    if (_lru_list->put(tcpData.getConnectionData().flowKey, tcpData.getConnectionData().endTime, &_deleted_data)) {
+    if (_lru_list->put(tcpData.getConnectionData().flowKey, tcp_latest_packet_time(tcpData.getConnectionData()), &_deleted_data)) {
         _lru_overflow.push_back(_deleted_data.first);
     }
 }

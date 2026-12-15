@@ -90,6 +90,16 @@ struct TcpFlowData {
     }
 };
 
+// The time of a TCP connection's latest packet. PcapPlusPlus leaves endTime zero on the packet that opens a connection,
+// whose time is startTime, and moves it forward from the next packet on.
+inline timeval tcp_latest_packet_time(const pcpp::ConnectionData &connection)
+{
+    const timeval &end = connection.endTime;
+    const timeval &start = connection.startTime;
+    bool end_is_later = end.tv_sec > start.tv_sec || (end.tv_sec == start.tv_sec && end.tv_usec >= start.tv_usec);
+    return end_is_later ? end : start;
+}
+
 class PcapInputStream : public visor::InputStream
 {
 

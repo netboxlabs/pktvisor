@@ -22,6 +22,8 @@
 #include <netinet/in.h>
 #endif
 
+#include "PcapInputStream.h"
+
 
 TEST_CASE("Top K Src Ports", "[pcap][ipv4][topk][dns][udp]")
 {
@@ -52,3 +54,39 @@ TEST_CASE("Top K Src Ports", "[pcap][ipv4][topk][dns][udp]")
 
 }
 
+TEST_CASE("A TCP connection's latest packet time", "[pcap][tcp]")
+{
+    pcpp::ConnectionData connection;
+    connection.startTime = {1567706433, 255671};
+
+    SECTION("on the packet that opened the connection, which leaves endTime unset")
+    {
+        auto latest = visor::input::pcap::tcp_latest_packet_time(connection);
+        CHECK(latest.tv_sec == 1567706433);
+        CHECK(latest.tv_usec == 255671);
+    }
+
+    SECTION("from the next packet on")
+    {
+        connection.endTime = {1567706433, 255866};
+        auto latest = visor::input::pcap::tcp_latest_packet_time(connection);
+        CHECK(latest.tv_sec == 1567706433);
+        CHECK(latest.tv_usec == 255866);
+    }
+
+    SECTION("from a next packet in a later second")
+    {
+        connection.endTime = {1567706434, 100};
+        auto latest = visor::input::pcap::tcp_latest_packet_time(connection);
+        CHECK(latest.tv_sec == 1567706434);
+        CHECK(latest.tv_usec == 100);
+    }
+
+    SECTION("when the next packet's time is earlier than the first's")
+    {
+        connection.endTime = {1567706432, 999999};
+        auto latest = visor::input::pcap::tcp_latest_packet_time(connection);
+        CHECK(latest.tv_sec == 1567706433);
+        CHECK(latest.tv_usec == 255671);
+    }
+}

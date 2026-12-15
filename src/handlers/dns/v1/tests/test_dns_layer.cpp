@@ -135,6 +135,31 @@ TEST_CASE("Parse DNS TCP IPv4 tests", "[pcap][ipv4][tcp][dns]")
     CHECK(j["top_qname2"][0]["estimate"] == 420);
 }
 
+TEST_CASE("Parse DNS TCP connections the capture joined without their SYN", "[pcap][ipv4][tcp][dns]")
+{
+    // no SYN in this capture: PcapPlusPlus skips the empty ACK before each query and opens the connection on it
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp_no_syn.pcap");
+    stream.config_set("bpf", "");
+
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    DnsStreamHandler dns_handler{"dns-test", stream_proxy, &c};
+
+    dns_handler.start();
+    stream.start();
+    dns_handler.stop();
+    stream.stop();
+
+    auto counters = dns_handler.metrics()->bucket(0)->counters();
+
+    CHECK(counters.queries.value() == 10);
+    CHECK(counters.replies.value() == 10);
+    CHECK(counters.xacts_total.value() == 10);
+    CHECK(counters.xacts_timed_out.value() == 0);
+}
+
 TEST_CASE("Parse DNS UDP IPv6 tests", "[pcap][ipv6][udp][dns]")
 {
 

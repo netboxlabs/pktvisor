@@ -413,8 +413,8 @@ void DnsStreamHandler::tcp_message_ready_cb(int8_t side, const pcpp::TcpStreamDa
     pcpp::ProtocolType l3Type{iter->second.l3Type};
     auto port{iter->second.port};
     timespec stamp{0, 0};
-    // for tcp, endTime is updated by pcpp to represent the time stamp from the latest packet in the stream
-    TIMEVAL_TO_TIMESPEC(&tcpData.getConnectionData().endTime, &stamp);
+    auto latest = tcp_latest_packet_time(tcpData.getConnectionData());
+    TIMEVAL_TO_TIMESPEC(&latest, &stamp);
 
     auto got_dns_message = [this, &conn = tcpData.getConnectionData(), port, dir, l3Type, flowKey, stamp](std::unique_ptr<uint8_t[]> data, size_t size) {
         // this dummy packet prevents DnsLayer from owning and trying to free the data. it is otherwise unused by the DNS layer,
