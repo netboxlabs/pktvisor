@@ -30,7 +30,7 @@ jobs:
       - name: Python Setup
         uses: actions/setup-python@v6
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
 
       - name: Get Conan
         id: conan
