@@ -12,17 +12,17 @@ services:
     volumes:
       - './config/telegraf-pop2.conf:/etc/telegraf/telegraf.conf:ro'
   elasticsearch:
-    image: elasticsearch:7.9.3
+    image: elasticsearch:7.17.28
     environment:
       - 'ES_JAVA_OPTS=-Xms512m -Xmx512m'
       - 'discovery.type=single-node'
   kibana:
-    image: kibana:7.9.3
+    image: kibana:7.17.29
     environment:
       - 'ELASTICSEARCH_HOSTS=http://elasticsearch:9200'
     ports:
       - '5601:5601'
   grafana:
-    image: grafana/grafana:7.3.0
+    image: grafana/grafana:7.5.17
     ports:
       - '3000:3000'
