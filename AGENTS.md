@@ -11,11 +11,11 @@ and reads [`renovate.json5`](renovate.json5). There is no Renovate workflow in t
 repo. Dependabot stays on for security alerts only.
 
 - It covers the Conan packages in `conanfile.py`, the Go module under `golang/`,
-  `automated_tests/requirements.txt`, the Dockerfiles and the GitHub Actions pins.
-- Grouped PRs: Conan patch updates, non-major Go, non-major Python test
-  requirements, non-major Docker, and non-major GitHub Actions. Conan minor and
-  major updates, and the TLS and network libraries (`openssl`, `libcurl`,
-  `libnghttp2`, `libpcap`), get one PR per package.
+  the Dockerfiles and the GitHub Actions pins.
+- Grouped PRs: Conan patch updates, non-major Go, non-major Docker, and
+  non-major GitHub Actions. Conan minor and major updates, and the TLS and
+  network libraries (`openssl`, `libcurl`, `libnghttp2`, `libpcap`), get one
+  PR per package.
 - A new release is held for 7 days before a PR opens. Security fixes skip that wait.
 - Nothing automerges. A Conan or base-image bump can pass CI and still change the
   shipped binary, so review a Renovate PR like any other and run the build and

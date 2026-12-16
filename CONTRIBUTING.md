@@ -60,7 +60,7 @@ skipped.
 | Check | Workflow | What it does |
 |-------|----------|--------------|
 | `Analyze (cpp)` | CodeQL | Scans the C/C++ code with CodeQL, without building it. |
-| `Analyze (go)`, `Analyze (python)` | CodeQL (Go/Python) | Scans the Go and Python code with CodeQL. |
+| `Analyze (go)` | CodeQL (Go) | Scans the Go code with CodeQL. |
 | `CodeQL` | (code scanning) | Posted by GitHub once the analyses are uploaded. It lists the alerts the pull request adds. |
 | `Dependency Review` | Dependency Review | Looks for known vulnerabilities in the dependencies the pull request adds or changes. |
 
@@ -68,16 +68,16 @@ The CodeQL scans run the `security-extended` queries. A repository ruleset
 then checks the code scanning results of each pull request. It flags the pull
 request when:
 
-* an analysis that `develop` has (C/C++, Go or Python) has not reported for
-  the pull request yet; or
+* an analysis that `develop` has (C/C++ or Go) has not reported for the pull
+  request yet; or
 * CodeQL finds an alert with severity `error`, or a security alert of `high`
   or `critical` severity, and every line of the alert is in the pull
   request's diff.
 
 Dependency review flags a dependency with a known vulnerability of `high` or
 `critical` severity in runtime scope. It reads GitHub's dependency graph: the
-Go modules, the Python test requirements and the GitHub Actions used here. It
-does not see the C/C++ packages that Conan installs.
+Go modules and the GitHub Actions used here. It does not see the C/C++
+packages that Conan installs.
 
 ### When a check fails
 

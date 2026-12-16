@@ -5,9 +5,8 @@ name: Dependency Review
 # the organisation's standard dependency review, which lives in a private
 # repository that a public repository cannot call.
 #
-# It reads GitHub's dependency graph: the Go modules, the Python test
-# requirements and the GitHub Actions in this repository. It does not see the
-# C/C++ packages that Conan installs.
+# It reads GitHub's dependency graph: the Go modules and the GitHub Actions in
+# this repository. It does not see the C/C++ packages that Conan installs.
 #
 # No path filter, so the check reports on every pull request.
 
