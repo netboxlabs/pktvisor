@@ -129,6 +129,8 @@ private:
     lib::utils::IPv4subnetList _hostIPv4;
     lib::utils::IPv6subnetList _hostIPv6;
     PacketDirection _packet_dir_cache{PacketDirection::unknown};
+    // the packet the TCP reassembly is processing, if any
+    pcpp::Packet *_tcp_packet{nullptr};
 
     PcapSource _cur_pcap_source{PcapSource::unknown};
 
@@ -161,6 +163,8 @@ protected:
     void _open_pcap(const std::string &fileName, const std::string &bpfFilter);
     void _open_libpcap_iface(const std::string &bpfFilter = "");
     void _get_hosts_from_libpcap_iface();
+    PacketDirection _get_direction(const pcpp::IPAddress &src, const pcpp::IPAddress &dst);
+    PacketDirection _tcp_data_direction(int8_t side, const pcpp::ConnectionData &connection);
     void _generate_mock_traffic();
     std::string _get_interface_list() const;
 

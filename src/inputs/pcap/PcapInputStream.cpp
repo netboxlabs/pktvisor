@@ -287,11 +287,49 @@ void PcapInputStream::stop()
     }
 }
 
+PacketDirection PcapInputStream::_get_direction(const pcpp::IPAddress &src, const pcpp::IPAddress &dst)
+{
+    if (src.isIPv4()) {
+        if (lib::utils::match_subnet(_hostIPv4, dst.getIPv4().toInt()).has_value()) {
+            return PacketDirection::toHost;
+        } else if (lib::utils::match_subnet(_hostIPv4, src.getIPv4().toInt()).has_value()) {
+            return PacketDirection::fromHost;
+        }
+    } else {
+        if (lib::utils::match_subnet(_hostIPv6, dst.getIPv6().toBytes()).has_value()) {
+            return PacketDirection::toHost;
+        } else if (lib::utils::match_subnet(_hostIPv6, src.getIPv6().toBytes()).has_value()) {
+            return PacketDirection::fromHost;
+        }
+    }
+    return PacketDirection::unknown;
+}
+
+// The direction of data one side of a connection sent. PcapPlusPlus can deliver a side's buffered data while it
+// processes another packet, or none, so the direction of the packet being processed fits only data from that packet.
+// Other data takes the direction of the side's addresses, which PcapPlusPlus reads from the outer IP header.
+PacketDirection PcapInputStream::_tcp_data_direction(int8_t side, const pcpp::ConnectionData &connection)
+{
+    bool first_side = (side == 0);
+    const auto &src = first_side ? connection.srcIP : connection.dstIP;
+    const auto &dst = first_side ? connection.dstIP : connection.srcIP;
+    if (_tcp_packet) {
+        auto ip_layer = _tcp_packet->getLayerOfType<pcpp::IPLayer>();
+        auto tcp_layer = _tcp_packet->getLayerOfType<pcpp::TcpLayer>(true);
+        if (ip_layer && tcp_layer && ip_layer->getSrcIPAddress() == src && ip_layer->getDstIPAddress() == dst
+            && tcp_layer->getSrcPort() == (first_side ? connection.srcPort : connection.dstPort)) {
+            return _packet_dir_cache;
+        }
+    }
+    return _get_direction(src, dst);
+}
+
 void PcapInputStream::tcp_message_ready(int8_t side, const pcpp::TcpStreamData &tcpData)
 {
+    auto dir = _tcp_data_direction(side, tcpData.getConnectionData());
     std::shared_lock lock(_input_mutex);
     for (auto &proxy : _event_proxies) {
-        dynamic_cast<PcapInputEventProxy *>(proxy.get())->tcp_message_ready_cb(side, tcpData, _packet_dir_cache);
+        dynamic_cast<PcapInputEventProxy *>(proxy.get())->tcp_message_ready_cb(side, tcpData, dir);
     }
     if (_lru_list->put(tcpData.getConnectionData().flowKey, tcp_latest_packet_time(tcpData.getConnectionData()), &_deleted_data)) {
         _lru_overflow.push_back(_deleted_data.first);
@@ -438,17 +476,9 @@ void PcapInputStream::process_raw_packet(pcpp::RawPacket *rawPacket)
     auto IP4layer = packet.getLayerOfType<pcpp::IPv4Layer>();
     auto IP6layer = packet.getLayerOfType<pcpp::IPv6Layer>();
     if (IP4layer) {
-        if (lib::utils::match_subnet(_hostIPv4, IP4layer->getDstIPv4Address().toInt()).has_value()) {
-            _packet_dir_cache = PacketDirection::toHost;
-        } else if (lib::utils::match_subnet(_hostIPv4, IP4layer->getSrcIPv4Address().toInt()).has_value()) {
-            _packet_dir_cache = PacketDirection::fromHost;
-        }
+        _packet_dir_cache = _get_direction(IP4layer->getSrcIPAddress(), IP4layer->getDstIPAddress());
     } else if (IP6layer) {
-        if (lib::utils::match_subnet(_hostIPv6, IP6layer->getDstIPv6Address().toBytes()).has_value()) {
-            _packet_dir_cache = PacketDirection::toHost;
-        } else if (lib::utils::match_subnet(_hostIPv6, IP6layer->getSrcIPv6Address().toBytes()).has_value()) {
-            _packet_dir_cache = PacketDirection::fromHost;
-        }
+        _packet_dir_cache = _get_direction(IP6layer->getSrcIPAddress(), IP6layer->getDstIPAddress());
     }
 
     auto timestamp = rawPacket->getPacketTimeStamp();
@@ -467,7 +497,9 @@ void PcapInputStream::process_raw_packet(pcpp::RawPacket *rawPacket)
         // events, and each delivery takes it itself. The lock was only ever taken shared here, so it never kept another
         // thread off the reassembly state or the LRU list.
         lock.unlock();
+        _tcp_packet = &packet;
         auto result = _tcp_reassembly.reassemblePacket(packet);
+        _tcp_packet = nullptr;
         switch (result) {
         case pcpp::TcpReassembly::Error_PacketDoesNotMatchFlow:
         case pcpp::TcpReassembly::NonTcpPacket:
