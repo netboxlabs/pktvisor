@@ -162,6 +162,60 @@ TEST_CASE("Parse DNS TCP connections the capture joined without their SYN", "[pc
     CHECK(counters.orphan.value() == 0);
 }
 
+TEST_CASE("Parse DNS TCP replies at the time of their own packet", "[pcap][ipv4][tcp][dns]")
+{
+    // one connection, three transactions: answered in 2 ms, in 500 ms, and after 6 s, past the 5 s transaction TTL
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp_slow_replies.pcap");
+    stream.config_set("bpf", "");
+
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    DnsStreamHandler dns_handler{"dns-test", stream_proxy, &c};
+
+    dns_handler.start();
+    stream.start();
+    dns_handler.stop();
+    stream.stop();
+
+    auto event_data = dns_handler.metrics()->bucket(0)->event_data_locked();
+    CHECK(event_data.num_events->value() == 6);
+
+    auto counters = dns_handler.metrics()->bucket(0)->counters(TransactionDirection::unknown);
+    CHECK(counters.xacts.value() == 2);
+    CHECK(counters.timeout.value() == 1);
+    CHECK(counters.orphan.value() == 0);
+}
+
+TEST_CASE("Parse DNS TCP replies in the direction of the side that sent them", "[pcap][ipv4][tcp][dns]")
+{
+    // the host answers two queries on one connection. Its first reply arrives out of order, and PcapPlusPlus releases
+    // the reply's tail while it processes the client's next query
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp_reordered_reply.pcap");
+    stream.config_set("bpf", "");
+    stream.config_set("host_spec", "127.0.0.2/32");
+    stream.parse_host_spec();
+
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    DnsStreamHandler dns_handler{"dns-test", stream_proxy, &c};
+
+    dns_handler.start();
+    stream.start();
+    dns_handler.stop();
+    stream.stop();
+
+    auto event_data = dns_handler.metrics()->bucket(0)->event_data_locked();
+    CHECK(event_data.num_events->value() == 4);
+
+    auto counters = dns_handler.metrics()->bucket(0)->counters(TransactionDirection::in);
+    CHECK(counters.xacts.value() == 2);
+    CHECK(counters.orphan.value() == 0);
+}
+
 TEST_CASE("Parse DNS TCP tests with limit", "[pcap][ipv4][tcp][dns]")
 {
     // PcapPlusPlus ignores the later packets of a flow the cache limit closed until it purges the flow, by the wall clock

@@ -95,7 +95,11 @@ void BgpStreamHandler::tcp_message_ready_cb(int8_t side, const pcpp::TcpStreamDa
     auto latest = tcp_latest_packet_time(tcpData.getConnectionData());
     TIMEVAL_TO_TIMESPEC(&latest, &stamp);
 
-    auto got_bgp_message = [this, dir, l3Type, flowKey, stamp](std::unique_ptr<uint8_t[]> data, size_t size) {
+    if (!iter->second.sessionData[side]) {
+        iter->second.direction[side] = dir;
+    }
+
+    auto got_bgp_message = [this, dir = iter->second.direction[side], l3Type, flowKey, stamp](std::unique_ptr<uint8_t[]> data, size_t size) {
         // this dummy packet prevents BgpLayer from owning and trying to free the data. it is otherwise unused by the BGP layer,
         // instead using the packet meta data we pass in
         pcpp::Packet dummy_packet;
@@ -108,6 +112,8 @@ void BgpStreamHandler::tcp_message_ready_cb(int8_t side, const pcpp::TcpStreamDa
 
     if (!iter->second.sessionData[side]) {
         iter->second.sessionData[side] = std::make_unique<BgpTcpSessionData>(got_bgp_message);
+    } else {
+        iter->second.sessionData[side]->set_got_msg(got_bgp_message);
     }
 
     iter->second.sessionData[side]->receive_tcp_data(tcpData.getData(), tcpData.getDataLength());

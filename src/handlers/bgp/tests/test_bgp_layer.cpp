@@ -80,6 +80,28 @@ TEST_CASE("Parse BGP sessions the capture joined without their SYN", "[pcap][bgp
     CHECK(counters.total.value() == 9);
 }
 
+TEST_CASE("Parse BGP messages into the period of their own packet", "[pcap][bgp]")
+{
+    // one session: a keepalive from each side, then two more 70 s later, in the next period
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/bgp_keepalives_two_periods.pcap");
+    stream.config_set("bpf", "");
+
+    visor::Config c;
+    c.config_set<uint64_t>("num_periods", 2);
+    auto stream_proxy = stream.add_event_proxy(c);
+    BgpStreamHandler bgp_handler{"bgp-test", stream_proxy, &c};
+
+    bgp_handler.start();
+    stream.start();
+    bgp_handler.stop();
+    stream.stop();
+
+    CHECK(bgp_handler.metrics()->current_periods() == 2);
+    CHECK(bgp_handler.metrics()->bucket(0)->counters().KEEPALIVE.value() == 2);
+    CHECK(bgp_handler.metrics()->bucket(1)->counters().KEEPALIVE.value() == 2);
+}
+
 TEST_CASE("BGP to_prometheus and to_opentelemetry backends", "[pcap][bgp][backends]")
 {
     PcapInputStream stream{"pcap-test"};

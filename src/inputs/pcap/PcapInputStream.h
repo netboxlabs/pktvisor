@@ -73,6 +73,13 @@ public:
     {
     }
 
+    // The handlers' callbacks capture the packet time of the delivery they were made for. Each delivery replaces the
+    // callback before receive_tcp_data, or every message on a side would carry the time of that side's first delivery.
+    void set_got_msg(got_msg_cb got_data_handler)
+    {
+        _got_msg = std::move(got_data_handler);
+    }
+
     // called from pcpp::TcpReassembly callback, matches types
     virtual void receive_tcp_data(const uint8_t *data, size_t len) = 0;
 };
@@ -80,6 +87,9 @@ public:
 struct TcpFlowData {
 
     std::unique_ptr<TcpSessionData> sessionData[2];
+    // each side's direction, from the packet that delivered its first data: PcapPlusPlus can release a side's later data
+    // while it processes a packet from the other side, whose direction is that side's
+    PacketDirection direction[2]{PacketDirection::unknown, PacketDirection::unknown};
     pcpp::ProtocolType l3Type;
     uint16_t port;
 
