@@ -114,7 +114,7 @@ void NetStreamHandler::start()
                 }
             });
             _tcp_end_connection = _pcap_proxy->tcp_connection_end_signal.connect([this](const pcpp::ConnectionData &connectionData, pcpp::TcpReassembly::ConnectionEndReason reason) {
-                if (validate_tcp_data(connectionData, PacketDirection::unknown, connectionData.endTime)) {
+                if (validate_tcp_data(connectionData, PacketDirection::unknown, tcp_latest_packet_time(connectionData))) {
                     static_cast<PcapInputEventProxy *>(_event_proxy.get())->tcp_connection_end_signal(connectionData, reason);
                 }
             });
