@@ -1,4 +1,4 @@
-FROM golang:1.26-alpine
+FROM golang:1.27-alpine
 
 LABEL maintainer="netboxlabs"
 LABEL version="1.0.0"

@@ -1,5 +1,5 @@
 ARG PKTVISOR_TAG=latest
-FROM telegraf:1.16.2 as telegraf
+FROM telegraf:1.40.4 as telegraf
 
 FROM netboxlabs/pktvisor:${PKTVISOR_TAG}
 
