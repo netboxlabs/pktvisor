@@ -103,9 +103,13 @@ void BgpStreamHandler::tcp_message_ready_cb(int8_t side, const pcpp::TcpStreamDa
         // this dummy packet prevents BgpLayer from owning and trying to free the data. it is otherwise unused by the BGP layer,
         // instead using the packet meta data we pass in
         pcpp::Packet dummy_packet;
-        auto bgpLayer = pcpp::BgpLayer::parseBgpLayer(data.get(), size, nullptr, &dummy_packet);
-        if (!_filtering(bgpLayer, dir, l3Type, pcpp::TCP, stamp)) {
-            _metrics->process_bgp_layer(bgpLayer, dir, l3Type, pcpp::TCP, flowKey, stamp);
+        std::unique_ptr<pcpp::BgpLayer> bgpLayer{pcpp::BgpLayer::parseBgpLayer(data.get(), size, nullptr, &dummy_packet)};
+        if (!bgpLayer) {
+            // a message type, or an UPDATE, that PcapPlusPlus cannot parse: not counted
+            return;
+        }
+        if (!_filtering(bgpLayer.get(), dir, l3Type, pcpp::TCP, stamp)) {
+            _metrics->process_bgp_layer(bgpLayer.get(), dir, l3Type, pcpp::TCP, flowKey, stamp);
         }
         // data is freed upon return
     };
@@ -147,9 +151,56 @@ void BgpTcpSessionData::receive_tcp_data(const uint8_t *data, size_t len)
         return;
     }
 
-    auto bgp_data = std::make_unique<uint8_t[]>(len);
-    std::memcpy(bgp_data.get(), data, len);
-    _got_msg(std::move(bgp_data), len);
+    _buffer.append(reinterpret_cast<const char *>(data), len);
+
+    static const std::string marker(MARKER_SIZE, '\xff');
+    size_t pos{0};
+    while (_buffer.size() - pos >= HEADER_SIZE) {
+        if (_buffer.compare(pos, MARKER_SIZE, marker) != 0) {
+            // not a message start, as when a capture joins a session mid-message: skip ahead to the next marker
+            _synced = false;
+            auto next = _buffer.find(marker, pos + 1);
+            if (next == std::string::npos) {
+                // keep what may be the start of a marker
+                pos = _buffer.size() - (MARKER_SIZE - 1);
+                break;
+            }
+            pos = next;
+            continue;
+        }
+
+        if (!_synced && static_cast<unsigned char>(_buffer[pos + MARKER_SIZE]) == 0xff) {
+            // Out of sync, more ones after a marker are taken as a longer run of ones that ends with the marker. A first
+            // message of 65280 bytes or more, a size only extended messages reach, is lost or misread as a short one.
+            auto run_end = _buffer.find_first_not_of('\xff', pos + MARKER_SIZE);
+            if (run_end == std::string::npos) {
+                pos = _buffer.size() - MARKER_SIZE;
+                break;
+            }
+            pos = run_end - MARKER_SIZE;
+            continue;
+        }
+
+        // the length is in network byte order
+        size_t size = static_cast<unsigned char>(_buffer[pos + MARKER_SIZE]) << 8 | static_cast<unsigned char>(_buffer[pos + MARKER_SIZE + 1]);
+        if (size < HEADER_SIZE) {
+            // not a message: look for the next marker
+            _synced = false;
+            ++pos;
+            continue;
+        }
+        if (_buffer.size() - pos < size) {
+            // the rest of the message is in a later segment
+            break;
+        }
+
+        auto bgp_data = std::make_unique<uint8_t[]>(size);
+        std::memcpy(bgp_data.get(), _buffer.data() + pos, size);
+        pos += size;
+        _synced = true;
+        _got_msg(std::move(bgp_data), size);
+    }
+    _buffer.erase(0, pos);
 }
 
 void BgpMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Metric::Aggregate agg_operator)

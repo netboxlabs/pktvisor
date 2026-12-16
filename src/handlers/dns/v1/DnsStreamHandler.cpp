@@ -420,7 +420,7 @@ void DnsStreamHandler::tcp_message_ready_cb(int8_t side, const pcpp::TcpStreamDa
         iter->second.direction[side] = dir;
     }
 
-    auto got_dns_message = [this, &conn = tcpData.getConnectionData(), port, dir = iter->second.direction[side], l3Type, flowKey, stamp](std::unique_ptr<uint8_t[]> data, size_t size) {
+    auto got_dns_message = [this, &conn = tcpData.getConnectionData(), side, port, dir = iter->second.direction[side], l3Type, flowKey, stamp](std::unique_ptr<uint8_t[]> data, size_t size) {
         // this dummy packet prevents DnsLayer from owning and trying to free the data. it is otherwise unused by the DNS layer,
         // instead using the packet meta data we pass in
         pcpp::Packet dummy_packet;
@@ -432,12 +432,7 @@ void DnsStreamHandler::tcp_message_ready_cb(int8_t side, const pcpp::TcpStreamDa
             // signal for chained stream handlers, if we have any
             if (_event_proxy) {
                 dummy_packet.detachLayer(dnsLayer);
-                if (conn.srcIP.isIPv4()) {
-                    dummy_packet.addLayer(new pcpp::IPv4Layer(conn.srcIP.getIPv4(), conn.dstIP.getIPv4()), true);
-                } else {
-                    dummy_packet.addLayer(new pcpp::IPv6Layer(conn.srcIP.getIPv6(), conn.dstIP.getIPv6()), true);
-                }
-                dummy_packet.addLayer(new pcpp::TcpLayer(conn.srcPort, conn.dstPort), true);
+                add_tcp_side_layers(dummy_packet, conn, side);
                 dummy_packet.addLayer(dnsLayer, true);
                 static_cast<PcapInputEventProxy *>(_event_proxy.get())->tcp_reassembled_signal(dummy_packet, dir, l3Type, flowKey, stamp);
             }

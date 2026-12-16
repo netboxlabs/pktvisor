@@ -80,6 +80,79 @@ TEST_CASE("Parse BGP sessions the capture joined without their SYN", "[pcap][bgp
     CHECK(counters.total.value() == 9);
 }
 
+TEST_CASE("Parse BGP messages that share or span TCP segments", "[pcap][bgp]")
+{
+    // two KEEPALIVEs in one segment; an UPDATE split inside its length, whose second part also carries a KEEPALIVE;
+    // and an UPDATE split inside its marker
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/bgp_split_messages.pcap");
+    stream.config_set("bpf", "");
+
+    visor::Config c;
+    c.config_set<uint64_t>("num_periods", 1);
+    auto stream_proxy = stream.add_event_proxy(c);
+    BgpStreamHandler bgp_handler{"bgp-test", stream_proxy, &c};
+
+    bgp_handler.start();
+    stream.start();
+    bgp_handler.stop();
+    stream.stop();
+
+    auto counters = bgp_handler.metrics()->bucket(0)->counters();
+
+    CHECK(counters.OPEN.value() == 2);
+    CHECK(counters.UPDATE.value() == 2);
+    CHECK(counters.KEEPALIVE.value() == 3);
+    CHECK(counters.total.value() == 7);
+}
+
+TEST_CASE("Parse BGP sessions the capture joined in the middle of a message", "[pcap][bgp]")
+{
+    // the first segment starts with the tail of an UPDATE that ends in ones, then a KEEPALIVE
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/bgp_no_syn_mid_message.pcap");
+    stream.config_set("bpf", "");
+
+    visor::Config c;
+    c.config_set<uint64_t>("num_periods", 1);
+    auto stream_proxy = stream.add_event_proxy(c);
+    BgpStreamHandler bgp_handler{"bgp-test", stream_proxy, &c};
+
+    bgp_handler.start();
+    stream.start();
+    bgp_handler.stop();
+    stream.stop();
+
+    auto counters = bgp_handler.metrics()->bucket(0)->counters();
+
+    CHECK(counters.UPDATE.value() == 1);
+    CHECK(counters.KEEPALIVE.value() == 2);
+    CHECK(counters.total.value() == 3);
+}
+
+TEST_CASE("Parse BGP sessions that carry data that is not BGP between messages", "[pcap][bgp]")
+{
+    // a KEEPALIVE, data that is not BGP and ends in ones, then a KEEPALIVE whose marker continues the run of ones
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/bgp_non_bgp_data.pcap");
+    stream.config_set("bpf", "");
+
+    visor::Config c;
+    c.config_set<uint64_t>("num_periods", 1);
+    auto stream_proxy = stream.add_event_proxy(c);
+    BgpStreamHandler bgp_handler{"bgp-test", stream_proxy, &c};
+
+    bgp_handler.start();
+    stream.start();
+    bgp_handler.stop();
+    stream.stop();
+
+    auto counters = bgp_handler.metrics()->bucket(0)->counters();
+
+    CHECK(counters.KEEPALIVE.value() == 2);
+    CHECK(counters.total.value() == 2);
+}
+
 TEST_CASE("Parse BGP messages into the period of their own packet", "[pcap][bgp]")
 {
     // one session: a keepalive from each side, then two more 70 s later, in the next period

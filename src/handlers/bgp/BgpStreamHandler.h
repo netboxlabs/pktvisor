@@ -107,6 +107,13 @@ public:
 
 class BgpTcpSessionData final : public TcpSessionData
 {
+    // a BGP message starts with a marker of 16 bytes of ones, then its length (header included) and its type
+    static constexpr size_t MARKER_SIZE = 16;
+    static constexpr size_t HEADER_SIZE = MARKER_SIZE + 3;
+
+    // whether the data so far ended on a message boundary, so the next byte starts a message
+    bool _synced{false};
+
 public:
     BgpTcpSessionData(got_msg_cb got_data_handler)
         : TcpSessionData(got_data_handler)
