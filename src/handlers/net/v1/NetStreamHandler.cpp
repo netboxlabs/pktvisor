@@ -103,19 +103,18 @@ void NetStreamHandler::start()
         // only connect to TCP reassembly data if it is in chaining mode
         if (_event_proxy) {
             _tcp_start_connection = _pcap_proxy->tcp_connection_start_signal.connect([this](const pcpp::ConnectionData &connectionData, PacketDirection dir) {
-                if (validate_tcp_data(connectionData, dir, connectionData.startTime)) {
+                if (validate_tcp_data(connectionData, 0, dir, connectionData.startTime)) {
                     static_cast<PcapInputEventProxy *>(_event_proxy.get())->tcp_connection_start_signal(connectionData, dir);
                 }
             });
             _tcp_message_connection = _pcap_proxy->tcp_message_ready_signal.connect([this](int8_t side, const pcpp::TcpStreamData &tcpData, PacketDirection dir) {
-                if (validate_tcp_data(tcpData.getConnectionData(), dir, tcpData.getTimeStamp())) {
+                if (validate_tcp_data(tcpData.getConnectionData(), side, dir, tcpData.getTimeStamp())) {
                     static_cast<PcapInputEventProxy *>(_event_proxy.get())->tcp_message_ready_signal(side, tcpData, dir);
                 }
             });
+            // not filtered: it carries no data, and a chained handler needs it to drop the connection
             _tcp_end_connection = _pcap_proxy->tcp_connection_end_signal.connect([this](const pcpp::ConnectionData &connectionData, pcpp::TcpReassembly::ConnectionEndReason reason) {
-                if (validate_tcp_data(connectionData, PacketDirection::unknown, tcp_latest_packet_time(connectionData))) {
-                    static_cast<PcapInputEventProxy *>(_event_proxy.get())->tcp_connection_end_signal(connectionData, reason);
-                }
+                static_cast<PcapInputEventProxy *>(_event_proxy.get())->tcp_connection_end_signal(connectionData, reason);
             });
         }
     } else if (_dnstap_proxy) {
@@ -194,15 +193,11 @@ void NetStreamHandler::set_end_tstamp(timespec stamp)
     }
 }
 
-bool NetStreamHandler::validate_tcp_data(const pcpp::ConnectionData &connectionData, PacketDirection dir, timeval timeInterval)
+bool NetStreamHandler::validate_tcp_data(const pcpp::ConnectionData &connectionData, int8_t side, PacketDirection dir, timeval timeInterval)
 {
+    // the filters read the address on the far side of the host, so the probe is built in the direction its side sends
     pcpp::Packet packet;
-    if (connectionData.srcIP.isIPv4()) {
-        packet.addLayer(new pcpp::IPv4Layer(connectionData.srcIP.getIPv4(), connectionData.dstIP.getIPv4()), true);
-    } else {
-        packet.addLayer(new pcpp::IPv6Layer(connectionData.srcIP.getIPv6(), connectionData.dstIP.getIPv6()), true);
-    }
-    packet.addLayer(new pcpp::TcpLayer(connectionData.srcPort, connectionData.dstPort), true);
+    add_tcp_side_layers(packet, connectionData, side);
 
     timespec stamp;
     TIMEVAL_TO_TIMESPEC(&timeInterval, &stamp);

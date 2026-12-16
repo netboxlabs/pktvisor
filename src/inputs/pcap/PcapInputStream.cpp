@@ -5,6 +5,7 @@
 #include "PcapInputStream.h"
 #include "NetworkInterfaceScan.h"
 #include "ThreadName.h"
+#include "VisorTcpLayer.h"
 #include <pcap.h>
 #include <timer.hpp>
 #ifdef __GNUC__
@@ -37,6 +38,19 @@
 using namespace std::chrono;
 
 namespace visor::input::pcap {
+
+void add_tcp_side_layers(pcpp::Packet &packet, const pcpp::ConnectionData &connection, int8_t side)
+{
+    bool first_side = (side == 0);
+    const auto &src = first_side ? connection.srcIP : connection.dstIP;
+    const auto &dst = first_side ? connection.dstIP : connection.srcIP;
+    if (src.isIPv4()) {
+        packet.addLayer(new pcpp::IPv4Layer(src.getIPv4(), dst.getIPv4()), true);
+    } else {
+        packet.addLayer(new pcpp::IPv6Layer(src.getIPv6(), dst.getIPv6()), true);
+    }
+    packet.addLayer(new pcpp::TcpLayer(first_side ? connection.srcPort : connection.dstPort, first_side ? connection.dstPort : connection.srcPort), true);
+}
 
 // a BPF filter the capture refused: one that compiles for no capture is the config's, which the admin API answers
 // 422; one that fails only for this capture, such as for its link type, is the host's

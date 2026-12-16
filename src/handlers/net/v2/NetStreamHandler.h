@@ -269,7 +269,7 @@ class NetStreamHandler final : public visor::StreamMetricsHandler<NetworkMetrics
     void process_tcp_reassembled_packet_cb(pcpp::Packet &payload, PacketDirection dir, pcpp::ProtocolType l3, uint32_t flowkey, timespec stamp);
     void set_start_tstamp(timespec stamp);
     void set_end_tstamp(timespec stamp);
-    bool validate_tcp_data(const pcpp::ConnectionData &connectionData, PacketDirection dir, timeval timeInterval);
+    bool validate_tcp_data(const pcpp::ConnectionData &connectionData, int8_t side, PacketDirection dir, timeval timeInterval);
 
     // Net Filters
     enum Filters {

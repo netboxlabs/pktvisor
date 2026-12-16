@@ -308,7 +308,7 @@ TEST_CASE("Parse DNS TCP data with NET filter geo", "[pcap][dns][net]")
     auto net_counters = net_handler.metrics()->bucket(0)->counters();
     auto event_data = net_handler.metrics()->bucket(0)->event_data_locked();
 
-    CHECK(event_data.num_events->value() == 2310);
+    CHECK(event_data.num_events->value() == 2100);
     CHECK(net_counters.TCP.value() == 2100);
     CHECK(net_counters.IPv4.value() == 2100);
 
@@ -323,6 +323,109 @@ TEST_CASE("Parse DNS TCP data with NET filter geo", "[pcap][dns][net]")
     auto dns_counters_2 = dns_handler_2.metrics()->bucket(0)->counters();
     CHECK(dns_counters_2.TCP.value() == 420);
     CHECK(dns_counters_2.IPv4.value() == 420);
+}
+
+TEST_CASE("NET with a geo filter passes every TCP connection end to chained handlers", "[pcap][dns][net]")
+{
+    CHECK_NOTHROW(visor::geo::GeoIP().enable("tests/fixtures/GeoIP2-City-Test.mmdb"));
+    CHECK_NOTHROW(visor::geo::GeoASN().enable("tests/fixtures/GeoIP2-ISP-Test.mmdb"));
+
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp.pcap");
+    stream.config_set("bpf", "");
+    stream.config_set("host_spec", "127.0.0.0/24");
+    stream.parse_host_spec();
+
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    NetStreamHandler net_handler{"net-test", stream_proxy, &c};
+    net_handler.set_event_proxy(stream.create_event_proxy(c));
+    // a chained handler drops its state for a connection when the connection's end reaches it
+    size_t ends{0};
+    static_cast<PcapInputEventProxy *>(net_handler.get_event_proxy())->tcp_connection_end_signal.connect([&ends](const pcpp::ConnectionData &, pcpp::TcpReassembly::ConnectionEndReason) {
+        ++ends;
+    });
+
+    net_handler.config_set<bool>("geoloc_notfound", true);
+
+    net_handler.start();
+    stream.start();
+    stream.stop();
+    net_handler.stop();
+
+    CHECK(ends == 210);
+
+    CHECK(net_handler.metrics()->bucket(0)->counters().filtered.value() == 0);
+}
+
+TEST_CASE("NET with a geo filter checks the remote end of both sides of a chained TCP connection", "[pcap][dns][net]")
+{
+    CHECK_NOTHROW(visor::geo::GeoIP().enable("tests/fixtures/GeoIP2-City-Test.mmdb"));
+    CHECK_NOTHROW(visor::geo::GeoASN().enable("tests/fixtures/GeoIP2-ISP-Test.mmdb"));
+
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp_geo_client.pcap");
+    stream.config_set("bpf", "");
+    stream.config_set("host_spec", "192.168.0.0/24");
+    stream.parse_host_spec();
+
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    NetStreamHandler net_handler{"net-test", stream_proxy, &c};
+    net_handler.set_event_proxy(stream.create_event_proxy(c));
+    DnsStreamHandler dns_handler{"dns-test", net_handler.get_event_proxy(), &c};
+
+    // the client is in the United States; the host has no location, so a check of its address would filter the replies
+    net_handler.config_set<visor::Configurable::StringList>("only_geoloc_prefix", {"NA/United States"});
+
+    dns_handler.start();
+    net_handler.start();
+    stream.start();
+    stream.stop();
+    net_handler.stop();
+    dns_handler.stop();
+
+    auto counters = dns_handler.metrics()->bucket(0)->counters();
+    CHECK(counters.queries.value() == 2);
+    CHECK(counters.replies.value() == 2);
+    CHECK(counters.xacts_in.value() == 2);
+
+    CHECK(net_handler.metrics()->bucket(0)->counters().filtered.value() == 0);
+}
+
+TEST_CASE("NET chained after DNS reads the remote end of both sides of a TCP connection", "[pcap][dns][net]")
+{
+    CHECK_NOTHROW(visor::geo::GeoIP().enable("tests/fixtures/GeoIP2-City-Test.mmdb"));
+    CHECK_NOTHROW(visor::geo::GeoASN().enable("tests/fixtures/GeoIP2-ISP-Test.mmdb"));
+
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp_geo_client.pcap");
+    stream.config_set("bpf", "");
+    stream.config_set("host_spec", "192.168.0.0/24");
+    stream.parse_host_spec();
+
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    DnsStreamHandler dns_handler{"dns-test", stream_proxy, &c};
+    dns_handler.set_event_proxy(stream.create_event_proxy(c));
+    NetStreamHandler net_handler{"net-test", dns_handler.get_event_proxy(), &c};
+
+    // the client is in the United States; the host has no location, so a check of its address would filter the replies
+    net_handler.config_set<visor::Configurable::StringList>("only_geoloc_prefix", {"NA/United States"});
+
+    net_handler.start();
+    dns_handler.start();
+    stream.start();
+    stream.stop();
+    dns_handler.stop();
+    net_handler.stop();
+
+    auto counters = net_handler.metrics()->bucket(0)->counters();
+    CHECK(counters.TCP.value() == 4);
+    CHECK(counters.filtered.value() == 0);
 }
 
 TEST_CASE("Parse net dnstap stream", "[dnstap][net][!mayfail]")

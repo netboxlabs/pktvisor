@@ -15,6 +15,7 @@ target_include_directories(VisorInputPcap
 target_link_libraries(VisorInputPcap
         PUBLIC
         Visor::Core
+        Visor::Lib::Tcp
         Visor::Lib::Utils
         )
 

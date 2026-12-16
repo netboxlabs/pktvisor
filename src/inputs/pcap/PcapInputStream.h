@@ -110,6 +110,10 @@ inline timeval tcp_latest_packet_time(const pcpp::ConnectionData &connection)
     return end_is_later ? end : start;
 }
 
+// Adds the IP and TCP layers of a packet sent by one side of a connection. Side 0 sent the connection's first packet,
+// from srcIP.
+void add_tcp_side_layers(pcpp::Packet &packet, const pcpp::ConnectionData &connection, int8_t side);
+
 class PcapInputStream : public visor::InputStream
 {
 
