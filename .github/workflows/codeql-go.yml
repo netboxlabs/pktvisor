@@ -1,8 +1,13 @@
-name: "CodeQL (Go/Python)"
+name: "CodeQL (Go)"
 
-# Lightweight CodeQL for Go and Python that runs on PRs, so it can back a
-# merge gate. code-ql.yml scans C/C++ on pull requests and pushes to develop
-# too, without a build.
+# Lightweight CodeQL for Go that runs on PRs, so it can back a merge gate.
+# code-ql.yml scans C/C++ on pull requests and pushes to develop too, without
+# a build.
+#
+# Code scanning names each analysis by workflow file, job and category, and the
+# code scanning ruleset waits for every analysis develop has. Keep this file
+# name, the job ID `analyze` and the category `/language:go`; changing any of
+# them can leave pull requests waiting for the old analysis.
 
 on:
   push:
@@ -21,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [go, python]
+        language: [go]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6

@@ -60,15 +60,6 @@
       groupSlug: 'non-major-go',
     },
     {
-      description: 'Group non-major Python test requirements (automated_tests/)',
-      matchManagers: ['pip_requirements'],
-      matchUpdateTypes: ['minor', 'patch'],
-      groupName: 'non-major Python test dependencies',
-      groupSlug: 'non-major-python',
-      semanticCommitType: 'test',
-      semanticCommitScope: 'deps',
-    },
-    {
       description: 'Group non-major Docker updates (build images and Dockerfiles)',
       matchManagers: ['dockerfile', 'docker-compose'],
       matchUpdateTypes: ['minor', 'patch', 'pin', 'digest'],
