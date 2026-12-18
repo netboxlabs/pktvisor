@@ -12,7 +12,7 @@ services:
     volumes:
       - './config/telegraf-pop2.conf:/etc/telegraf/telegraf.conf:ro'
   elasticsearch:
-    image: elasticsearch:7.17.28
+    image: elasticsearch:9.5.7
     environment:
       - 'ES_JAVA_OPTS=-Xms512m -Xmx512m'
       - 'discovery.type=single-node'
