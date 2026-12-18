@@ -364,6 +364,7 @@ std::string PolicyManager::_get_policy_name(YAML::const_iterator it)
         throw PolicyException("expecting policy identifier");
     }
     auto policy_name = it->first.as<std::string>();
+    AbstractModule::check_addressable_name(policy_name);
     spdlog::get("visor")->info("policy [{}]: parsing", policy_name);
     if (!it->second.IsMap()) {
         throw PolicyException("expecting policy configuration map");

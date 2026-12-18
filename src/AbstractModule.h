@@ -38,6 +38,19 @@ protected:
 public:
     inline static const std::string MODULE_ID_REGEX = "[a-zA-Z_][a-zA-Z0-9_-]*";
 
+    // The admin API names policies and taps in its URL paths, and httplib matches no regex route on a path longer than
+    // CPPHTTPLIB_REGEX_ROUTE_PATH_MAX_LENGTH (256), so a module with a longer name would answer 404 on some of them.
+    // The longest name is the resources policy of a tap's input, <tap>-<hash of up to 16 hex digits>-resources, and the
+    // longest path /api/v1/policies/<name>/metrics/prometheus: 36 + 180 + 27 = 243 characters, with room to spare.
+    inline static const std::size_t ADDRESSABLE_NAME_MAX_LENGTH = 180;
+
+    static void check_addressable_name(const std::string &name)
+    {
+        if (name.size() > ADDRESSABLE_NAME_MAX_LENGTH) {
+            throw std::invalid_argument("invalid module name: " + name + " is longer than " + std::to_string(ADDRESSABLE_NAME_MAX_LENGTH) + " characters");
+        }
+    }
+
     AbstractModule(const std::string &name)
         : _name(name)
     {

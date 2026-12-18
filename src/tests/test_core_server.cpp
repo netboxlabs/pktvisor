@@ -493,6 +493,76 @@ visor:
     }
 }
 
+TEST_CASE("POST routes load a name as long as the admin API can address and refuse a longer one", "[api][taps][policies]")
+{
+    CoreRegistry registry;
+    visor::load_builtin_plugins(registry);
+    registry.start(nullptr);
+
+    const std::string longest(AbstractModule::ADDRESSABLE_NAME_MAX_LENGTH, 'n');
+    const auto too_long = longest + "n";
+    const auto refusal = json{{"error", fmt::format("invalid module name: {} is longer than {} characters", too_long, AbstractModule::ADDRESSABLE_NAME_MAX_LENGTH)}};
+
+    SECTION("every policy a tap and a policy of the longest names make is addressable")
+    {
+        httplib::Response tap;
+        api::post_taps(*registry.tap_manager(), fmt::format("visor:\n  taps:\n    {}:\n      input_type: mock\n", longest), tap);
+        REQUIRE(tap.status == 201);
+        const auto on_tap = fmt::format(R"(
+visor:
+  policies:
+    {0}:
+      kind: collection
+      input:
+        tap: {0}
+        input_type: mock
+      handlers:
+        modules:
+          net:
+            type: net
+)",
+            longest);
+        httplib::Response res;
+        api::post_policies(*registry.policy_manager(), on_tap, res);
+        REQUIRE(res.status == 201);
+        // the policy, and the resources policy of its input
+        auto names = registry.policy_manager()->module_get_keys();
+        CHECK(names.size() == 2);
+        for (const auto &name : names) {
+            CAPTURE(name);
+            // httplib matches no regex route on a longer path
+            CHECK(fmt::format("/api/v1/policies/{}/metrics/prometheus", name).size() <= CPPHTTPLIB_REGEX_ROUTE_PATH_MAX_LENGTH);
+        }
+    }
+
+    SECTION("POST /api/v1/taps")
+    {
+        httplib::Response res;
+        api::post_taps(*registry.tap_manager(), fmt::format("visor:\n  taps:\n    {}:\n      input_type: mock\n", longest), res);
+        CHECK(res.status == 201);
+
+        httplib::Response refused;
+        api::post_taps(*registry.tap_manager(), fmt::format("visor:\n  taps:\n    {}:\n      input_type: mock\n", too_long), refused);
+        CHECK(refused.status == 422);
+        CHECK(json::parse(refused.body) == refusal);
+        CHECK_FALSE(registry.tap_manager()->module_exists(too_long));
+    }
+
+    SECTION("POST /api/v1/policies")
+    {
+        REQUIRE_NOTHROW(load_tap(registry));
+        httplib::Response res;
+        api::post_policies(*registry.policy_manager(), policy(longest), res);
+        CHECK(res.status == 201);
+
+        httplib::Response refused;
+        api::post_policies(*registry.policy_manager(), policy(too_long), refused);
+        CHECK(refused.status == 422);
+        CHECK(json::parse(refused.body) == refusal);
+        CHECK_FALSE(registry.policy_manager()->module_exists(too_long));
+    }
+}
+
 TEST_CASE("A policy POST naming a tap that does not exist answers 422 and creates nothing", "[api][policies]")
 {
     CoreRegistry registry;
