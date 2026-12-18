@@ -51,6 +51,7 @@ std::vector<Tap *> TapManager::load(const YAML::Node &tap_yaml, bool strict, boo
             throw TapException("expecting tap identifier");
         }
         auto tap_name = it->first.as<std::string>();
+        AbstractModule::check_addressable_name(tap_name);
         spdlog::get("visor")->info("tap [{}]: parsing", tap_name);
         if (!it->second.IsMap()) {
             throw TapException("expecting tap configuration map");
