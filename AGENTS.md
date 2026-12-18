@@ -16,6 +16,9 @@ repo. Dependabot stays on for security alerts only.
   non-major GitHub Actions. Conan minor and major updates, and the TLS and
   network libraries (`openssl`, `libcurl`, `libnghttp2`, `libpcap`), get one
   PR per package.
+- The `go` line in `golang/go.mod` and the `golang` images update in separate
+  PRs. The CLI builds set `GOTOOLCHAIN=auto`, so when `go.mod` is ahead they
+  download the Go it names instead of failing.
 - A new release is held for 7 days before a PR opens. Security fixes skip that wait.
 - Nothing automerges. A Conan or base-image bump can pass CI and still change the
   shipped binary, so review a Renovate PR like any other and run the build and
