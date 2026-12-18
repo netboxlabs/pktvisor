@@ -68,6 +68,23 @@ CoreServer::~CoreServer()
     stop();
 }
 
+namespace {
+
+// Routes take a name or a period as a path param, not as a regex group: libstdc++'s std::regex_match recurses on every
+// character of the path, which overflows a musl thread's stack on a path a few hundred characters long. A path param
+// matches any one segment, even an empty one, and the route also matches the path with a trailing slash, so a request
+// whose params are not what the route takes answers 404, as a request no route matches does.
+bool routed(const httplib::Request &req, httplib::Response &res, bool params_valid)
+{
+    if (params_valid && req.path.back() != '/') {
+        return true;
+    }
+    res.status = 404;
+    return false;
+}
+
+}
+
 void CoreServer::_setup_routes(const PrometheusConfig &prom_config)
 {
 
@@ -108,12 +125,18 @@ void CoreServer::_setup_routes(const PrometheusConfig &prom_config)
         }
     });
     // 3.0.x compatible: reference "default" policy
-    _svr.Get(R"(/api/v1/metrics/bucket/(\d+))", [&](const httplib::Request &req, httplib::Response &res) {
-        api::get_default_bucket(*_registry->policy_manager(), req.matches[1].str(), res);
+    _svr.Get("/api/v1/metrics/bucket/:period", [&](const httplib::Request &req, httplib::Response &res) {
+        const auto &period = req.path_params.at("period");
+        if (routed(req, res, is_digits(period))) {
+            api::get_default_bucket(*_registry->policy_manager(), period, res);
+        }
     });
     // 3.0.x compatible: reference "default" policy
-    _svr.Get(R"(/api/v1/metrics/window/(\d+))", [&](const httplib::Request &req, httplib::Response &res) {
-        api::get_default_window(*_registry->policy_manager(), req.matches[1].str(), res);
+    _svr.Get("/api/v1/metrics/window/:period", [&](const httplib::Request &req, httplib::Response &res) {
+        const auto &period = req.path_params.at("period");
+        if (routed(req, res, is_digits(period))) {
+            api::get_default_window(*_registry->policy_manager(), period, res);
+        }
     });
     // "default" policy prometheus
     if (!prom_config.default_path.empty()) {
@@ -140,8 +163,11 @@ void CoreServer::_setup_routes(const PrometheusConfig &prom_config)
             res.set_content(j.dump(), "text/json");
         }
     });
-    _svr.Get(fmt::format("/api/v1/taps/({})", AbstractModule::MODULE_ID_REGEX).c_str(), [&](const httplib::Request &req, httplib::Response &res) {
-        api::get_tap(*_registry->tap_manager(), req.matches[1].str(), res);
+    _svr.Get("/api/v1/taps/:name", [&](const httplib::Request &req, httplib::Response &res) {
+        const auto &name = req.path_params.at("name");
+        if (routed(req, res, AbstractModule::valid_module_id(name))) {
+            api::get_tap(*_registry->tap_manager(), name, res);
+        }
     });
     _svr.Post(R"(/api/v1/taps)", [&]([[maybe_unused]] const httplib::Request &req, httplib::Response &res) {
         json j = json::object();
@@ -160,8 +186,11 @@ void CoreServer::_setup_routes(const PrometheusConfig &prom_config)
         }
         api::post_taps(*_registry->tap_manager(), req.body, res);
     });
-    _svr.Delete(fmt::format("/api/v1/taps/({})", AbstractModule::MODULE_ID_REGEX).c_str(), [&](const httplib::Request &req, httplib::Response &res) {
-        api::delete_tap(*_registry->policy_manager(), req.matches[1].str(), res);
+    _svr.Delete("/api/v1/taps/:name", [&](const httplib::Request &req, httplib::Response &res) {
+        const auto &name = req.path_params.at("name");
+        if (routed(req, res, AbstractModule::valid_module_id(name))) {
+            api::delete_tap(*_registry->policy_manager(), name, res);
+        }
     });
     // Policies
     _svr.Get(R"(/api/v1/policies)", [&]([[maybe_unused]] const httplib::Request &req, httplib::Response &res) {
@@ -198,22 +227,38 @@ void CoreServer::_setup_routes(const PrometheusConfig &prom_config)
         }
         api::post_policies(*_registry->policy_manager(), req.body, res);
     });
-    _svr.Get(fmt::format("/api/v1/policies/({})", AbstractModule::MODULE_ID_REGEX).c_str(), [&](const httplib::Request &req, httplib::Response &res) {
-        api::get_policy(*_registry->policy_manager(), req.matches[1].str(), res);
+    _svr.Get("/api/v1/policies/:name", [&](const httplib::Request &req, httplib::Response &res) {
+        const auto &name = req.path_params.at("name");
+        if (routed(req, res, AbstractModule::valid_module_id(name))) {
+            api::get_policy(*_registry->policy_manager(), name, res);
+        }
     });
-    _svr.Delete(fmt::format("/api/v1/policies/({})", AbstractModule::MODULE_ID_REGEX).c_str(), [&](const httplib::Request &req, httplib::Response &res) {
-        api::delete_policy(*_registry->policy_manager(), req.matches[1].str(), res);
+    _svr.Delete("/api/v1/policies/:name", [&](const httplib::Request &req, httplib::Response &res) {
+        const auto &name = req.path_params.at("name");
+        if (routed(req, res, AbstractModule::valid_module_id(name))) {
+            api::delete_policy(*_registry->policy_manager(), name, res);
+        }
     });
-    _svr.Get(fmt::format("/api/v1/policies/({})/metrics/(window|bucket)/(\\d+)", AbstractModule::MODULE_ID_REGEX).c_str(), [&](const httplib::Request &req, httplib::Response &res) {
+    _svr.Get("/api/v1/policies/:name/metrics/:kind/:period", [&](const httplib::Request &req, httplib::Response &res) {
+        const auto &name = req.path_params.at("name");
+        const auto &kind = req.path_params.at("kind");
+        const auto &period = req.path_params.at("period");
+        if (!routed(req, res, AbstractModule::valid_module_id(name) && (kind == "window" || kind == "bucket") && is_digits(period))) {
+            return;
+        }
         // special route to get all policy metrics in one call, for scraping performance reasons
-        auto all = (req.matches[1] == "__all");
-        auto names = all ? _registry->policy_manager()->module_get_keys() : std::vector<std::string>{req.matches[1].str()};
-        api::get_policies_metrics(*_registry->policy_manager(), names, all, req.matches[3].str(), req.matches[2] == "window", res);
+        auto all = (name == "__all");
+        auto names = all ? _registry->policy_manager()->module_get_keys() : std::vector<std::string>{name};
+        api::get_policies_metrics(*_registry->policy_manager(), names, all, period, kind == "window", res);
     });
-    _svr.Get(fmt::format("/api/v1/policies/({})/metrics/prometheus", AbstractModule::MODULE_ID_REGEX).c_str(), [&](const httplib::Request &req, httplib::Response &res) {
+    _svr.Get("/api/v1/policies/:name/metrics/prometheus", [&](const httplib::Request &req, httplib::Response &res) {
+        const auto &name = req.path_params.at("name");
+        if (!routed(req, res, AbstractModule::valid_module_id(name))) {
+            return;
+        }
         // special route to get all policy metrics in one call, for scraping performance reasons
-        auto all = (req.matches[1] == "__all");
-        auto names = all ? _registry->policy_manager()->module_get_keys() : std::vector<std::string>{req.matches[1].str()};
+        auto all = (name == "__all");
+        auto names = all ? _registry->policy_manager()->module_get_keys() : std::vector<std::string>{name};
         api::get_policies_prometheus(*_registry->policy_manager(), names, all, res);
     });
     if (_otel) {

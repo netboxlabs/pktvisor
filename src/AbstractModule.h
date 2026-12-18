@@ -5,10 +5,10 @@
 #pragma once
 
 #include "Configurable.h"
+#include <algorithm>
 #include <atomic>
 #include <exception>
 #include <nlohmann/json.hpp>
-#include <regex>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
@@ -36,12 +36,22 @@ protected:
     }
 
 public:
+    // the format of a module name, which valid_module_id() checks
     inline static const std::string MODULE_ID_REGEX = "[a-zA-Z_][a-zA-Z0-9_-]*";
+
+    // Whether name matches MODULE_ID_REGEX. std::regex_match would do, but libstdc++ recurses on every character, so a
+    // name of a few hundred characters overflows a 128 KiB musl thread stack.
+    static bool valid_module_id(const std::string &name)
+    {
+        auto first = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; };
+        auto rest = [&first](char c) { return first(c) || (c >= '0' && c <= '9') || c == '-'; };
+        return !name.empty() && first(name.front()) && std::all_of(name.begin() + 1, name.end(), rest);
+    }
 
     AbstractModule(const std::string &name)
         : _name(name)
     {
-        if (!std::regex_match(name, std::regex(MODULE_ID_REGEX))) {
+        if (!valid_module_id(name)) {
             // every name the admin API loads comes from the request: an invalid_argument, which it answers 422
             throw std::invalid_argument("invalid module name: " + name);
         }
