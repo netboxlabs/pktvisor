@@ -16,8 +16,11 @@ services:
     environment:
       - 'ES_JAVA_OPTS=-Xms512m -Xmx512m'
       - 'discovery.type=single-node'
+      # Elasticsearch 8 and later turn on TLS and authentication by default;
+      # Kibana and telegraf here connect over plain HTTP.
+      - 'xpack.security.enabled=false'
   kibana:
-    image: kibana:7.17.29
+    image: kibana:9.5.7
     environment:
       - 'ELASTICSEARCH_HOSTS=http://elasticsearch:9200'
     ports:
