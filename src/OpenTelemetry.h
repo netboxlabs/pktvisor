@@ -95,9 +95,10 @@ class OpenTelemetry
             }
             client->enable_system_ca(false);
         }
-        // httplib verifies the collector once the handshake is done, by which time the client has sent it its
-        // certificate. Verifying during the handshake ends it first. httplib still verifies afterwards too, except the
-        // name of a host given with a trailing dot (below).
+        // The collector's name or address is verified during the handshake, so the handshake ends before the client
+        // sends its certificate to a collector it cannot verify. httplib's own name check would replace this one's
+        // flags, accepting partial wildcards and never reading the Common Name, and takes the host as given, trailing
+        // dot and all, so it is off and this one checks every host.
         auto ctx = static_cast<SSL_CTX *>(client->tls_context());
         auto param = SSL_CTX_get0_param(ctx);
         auto name = without_trailing_dot(config.endpoint);
@@ -109,17 +110,22 @@ class OpenTelemetry
                 throw std::runtime_error(fmt::format("OpenTelemetry TLS cannot verify a certificate for {}", config.endpoint));
             }
         }
+        client->enable_server_hostname_verification(false);
         // A trailing dot makes the name fully qualified, so the lookup keeps it, as does the Host header. Certificates
         // name hosts without it, and the TLS server name must not carry it (RFC 6066): Go's TLS servers, as the
         // OpenTelemetry Collector's, refuse a handshake whose server name does. httplib sends the host as given as the
-        // server name, and checks the certificate against it after the handshake. So the server name drops the dot
-        // here, and that check is left to the one above, which checks the name without it.
+        // server name, so the server name drops the dot here.
         if (name != config.endpoint) {
             SSL_CTX_set_info_callback(ctx, drop_server_name_dot);
-            client->enable_server_hostname_verification(false);
         }
-        SSL_CTX_set_app_data(ctx, &verify_error);
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, record_verify_error);
+        // Keeps why OpenSSL refused the certificate; OpenSSL ends the handshake on that first error. Set through
+        // httplib, which sets the context's verify callback for each connection and would drop one set directly.
+        client->set_server_certificate_verifier([&verify_error](const httplib::tls::VerifyContext &verify) {
+            if (!verify.preverify_ok) {
+                verify_error = verify.error_code;
+            }
+            return verify.preverify_ok;
+        });
         return client;
     }
 
@@ -145,17 +151,6 @@ class OpenTelemetry
         }
     }
 
-    // OpenSSL ends the handshake on the first error, so this keeps the error that refused the certificate
-    static int record_verify_error(int ok, X509_STORE_CTX *store)
-    {
-        if (!ok) {
-            auto ssl = static_cast<SSL *>(X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx()));
-            auto verify_error = static_cast<std::atomic<long> *>(SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl)));
-            *verify_error = X509_STORE_CTX_get_error(store);
-        }
-        return ok;
-    }
-
     // Logs the first push that fails, and the first that succeeds after it, so a collector that is down or refuses the
     // exporter, such as one whose certificate it cannot verify, shows in the log without a line for every push.
     void report(const httplib::Result &result)
@@ -167,9 +162,9 @@ class OpenTelemetry
         std::string failure;
         auto verify_error = _verify_error.exchange(X509_V_OK);
         if (!result && verify_error != X509_V_OK) {
-            // the verify callback ends the handshake on any certificate it refuses, which httplib reports as a failed
-            // connection. Only on Windows, with no CA file, can httplib's own check after the handshake still refuse
-            // one: that comes below as a failed verification, without a reason, as its code is a Windows one.
+            // OpenSSL ends the handshake on any certificate it refuses. Only on Windows, with no CA file, can httplib's
+            // own check after the handshake still refuse one: that comes below as a failed verification, without a
+            // reason, as its code is a Windows one.
             failure = fmt::format("{}: {}", httplib::to_string(httplib::Error::SSLServerVerification), X509_verify_cert_error_string(verify_error));
         } else if (!result) {
             failure = httplib::to_string(result.error());
@@ -211,13 +206,13 @@ public:
         , _target(fmt::format("{}:{}", config.endpoint, config.port_number))
     {
         // The destructor waits for a push it cannot stop. Stopping the client does not end a push that is connecting,
-        // and with TLS the handshake is part of that: each wait in it gives up after the connection timeout, which
-        // outlasts two lost SYNs or a lost handshake packet. Nor does it end the TLS close after the answer, which
-        // waits for the collector's close_notify up to the read timeout. Stopping ends a write or a wait for the answer
-        // at once. 10 seconds covers a packet lost twice, and is how long OpenTelemetry SDKs wait for a whole export by
-        // default, so collectors answer within it. A push stays well within the minute a closed window waits to be
-        // pushed. The DNS lookup has no timeout, and each of these bounds one wait, so a collector that sends a little at
-        // a time holds a push longer. httplib's defaults are 300 seconds to connect and to read.
+        // and with TLS the handshake is part of that: the connect, and then the whole handshake, each give up after the
+        // connection timeout, which outlasts two lost SYNs or a lost handshake packet. Stopping ends a write or a wait
+        // for the answer at once. 10 seconds covers a packet lost twice, and is how long OpenTelemetry SDKs wait for a
+        // whole export by default, so collectors answer within it. A push stays well within the minute a closed window
+        // waits to be pushed. The DNS lookup has no timeout, and the write and read timeouts each bound one wait, so a
+        // collector that sends a little at a time holds a push longer. httplib's defaults are 300 seconds to connect
+        // and to read.
         _client->set_connection_timeout(5);
         _client->set_write_timeout(10);
         _client->set_read_timeout(10);
@@ -247,8 +242,8 @@ public:
         _stopping = true;
         // A push waits up to 10 seconds for the collector to answer. Stopping the client ends the push in progress,
         // but not one that a tick past the _stopping check starts after it, so stop it until the tick is done. A push
-        // that is connecting, or closing its TLS connection, holds the client until that is done or times out (see the
-        // constructor), so this waits for it.
+        // that is connecting holds the client until it connects or times out (see the constructor), so this waits for
+        // it.
         _client->stop();
         while (!_tick_guard.try_cancel_for(std::chrono::milliseconds(50))) {
             _client->stop();
