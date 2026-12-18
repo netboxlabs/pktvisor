@@ -10,7 +10,9 @@ build() {
   cd /src
   # CGO_ENABLED=0 produces a portable static binary that runs on the glibc
   # runtime image, even though it is built on an Alpine/musl toolchain.
-  CGO_ENABLED=0 GOPROXY='https://proxy.golang.org|direct' GOOS=$INPUT_GOOS GOARCH=$INPUT_GOARCH go build -o pktvisor-cli cmd/pktvisor-cli/main.go
+  # GOTOOLCHAIN=auto fetches the Go that go.mod asks for when the image's Go is
+  # older; the image sets GOTOOLCHAIN=local, which fails the build instead.
+  CGO_ENABLED=0 GOTOOLCHAIN=auto GOPROXY='https://proxy.golang.org|direct' GOOS=$INPUT_GOOS GOARCH=$INPUT_GOARCH go build -o pktvisor-cli cmd/pktvisor-cli/main.go
 }
 
 copy() {

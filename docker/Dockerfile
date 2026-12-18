@@ -34,7 +34,8 @@ FROM golang:1.27-alpine AS gobuild
 COPY golang/ /src/
 WORKDIR /src/
 COPY --from=cppbuild /pktvisor-src/golang/pkg/client/version.go /src/pkg/client/version.go
-RUN CGO_ENABLED=0 go build -o pktvisor-cli cmd/pktvisor-cli/main.go
+# GOTOOLCHAIN=auto fetches the Go that go.mod asks for when the image's Go is older.
+RUN CGO_ENABLED=0 GOTOOLCHAIN=auto go build -o pktvisor-cli cmd/pktvisor-cli/main.go
 
 FROM ubuntu:noble AS runtime
 

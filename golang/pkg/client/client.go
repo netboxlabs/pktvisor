@@ -12,8 +12,11 @@ import (
 	"github.com/pkg/errors"
 	"io/ioutil"
 	"log"
+	"net"
 	"net/http"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -36,6 +39,13 @@ type client struct {
 	periods       string
 }
 
+// url brackets an IPv6 host, which net/url requires; -H accepts it with or
+// without brackets.
+func (c *client) url(path string) string {
+	host := strings.TrimSuffix(strings.TrimPrefix(c.config.Host, "["), "]")
+	return fmt.Sprintf("%s://%s%s", c.config.Protocol, net.JoinHostPort(host, strconv.Itoa(c.config.Port)), path)
+}
+
 func (c *client) GetPolicy() string {
 	return c.config.DefaultPolicy
 }
@@ -45,7 +55,7 @@ func (c *client) GetServerVersion() string {
 		return c.serverVersion
 	}
 	var appMetrics AppMetrics
-	URL := fmt.Sprintf("%s://%s:%d/api/v1/metrics/app", c.config.Protocol, c.config.Host, c.config.Port)
+	URL := c.url("/api/v1/metrics/app")
 	err := c.getMetrics(URL, &appMetrics)
 	if err != nil {
 		log.Println(err)
@@ -124,7 +134,7 @@ func (c *client) getMetrics(url string, payload interface{}) error {
 
 func (c *client) GetStats() (*StatSnapshot, error) {
 	var rawStats map[string]map[string]map[string]interface{}
-	err := c.getMetrics(fmt.Sprintf("%s://%s:%d/api/v1/policies/%s/metrics/window/%s", c.config.Protocol, c.config.Host, c.config.Port, c.config.DefaultPolicy, c.periods), &rawStats)
+	err := c.getMetrics(c.url(fmt.Sprintf("/api/v1/policies/%s/metrics/window/%s", c.config.DefaultPolicy, c.periods)), &rawStats)
 	if err != nil {
 		return nil, err
 	}
