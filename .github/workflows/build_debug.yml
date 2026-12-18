@@ -21,7 +21,7 @@ jobs:
     outputs:
       version_number: ${{ steps.build.outputs.version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Create Build Environment
         run: cmake -E make_directory ${{github.workspace}}/build
@@ -31,7 +31,7 @@ jobs:
         uses: turtlebrowser/get-conan@c171f295f3f507360ee018736a6608731aa2109d #v1.2
 
       - name: Setup Conan Cache
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{github.workspace}}/build/p/
           key: conan-${{ runner.os }}-amd64-debug-${{ hashFiles('conanfile.py', '*/conanfile.py') }}
@@ -97,13 +97,13 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Create Build Environment
         run: cmake -E make_directory ${{github.workspace}}/build
 
       - name: Setup Conan Cache
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{github.workspace}}/build/p/
           key: conan-${{ runner.os }}-amd64-debug-${{ hashFiles('conanfile.py', '*/conanfile.py') }}
@@ -131,7 +131,7 @@ jobs:
         run: ls -lha .
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pktvisor-artifacts
           path: ./
@@ -143,7 +143,7 @@ jobs:
     if: github.event_name != 'pull_request'
     steps:
       - name: Download to workspace
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: pktvisor-artifacts
 
