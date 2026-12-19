@@ -1,5 +1,15 @@
 name: Build-release
 
+# A push to master publishes a release:
+# - a draft GitHub release v<version>, with the amd64, arm64 and win64 zips attached;
+# - the netboxlabs/pktvisor:<version> and :latest images, each holding amd64 and arm64.
+#   build_cross.yml publishes the -alpine images from the same push.
+# Publish the draft by hand once its notes are written.
+#
+# A pull request to master, or a manual run, builds the same binaries and images and
+# publishes nothing. Every run fails if v<version> is already published, so bump the
+# version in CMakeLists.txt before merging to master again.
+
 on:
   workflow_dispatch:
   pull_request:
@@ -9,12 +19,22 @@ on:
     branches:
       - master
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   # Customize the CMake build type here (Release, Debug, RelWithDebInfo, etc.)
   BUILD_TYPE: Release
   CTEST_OUTPUT_ON_FAILURE: 1
   CONAN_NON_INTERACTIVE: 1
   CONAN_REVISIONS_ENABLED: 1
+  IMAGE_NAME: netboxlabs/pktvisor
+  # "true" only for a push to master: the one event that publishes.
+  PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
 
 jobs:
   unit-tests:
@@ -23,8 +43,8 @@ jobs:
         os: [ ubuntu-latest ]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      
+      - uses: actions/checkout@v6
+
       - name: Create Build Environment
         run: cmake -E make_directory ${{github.workspace}}/build
 
@@ -54,112 +74,82 @@ jobs:
         shell: bash
         run: sudo ctest --output-on-failure
 
-  prebuild-package:
-    needs: [ unit-tests ]
+  version:
     runs-on: ubuntu-latest
     outputs:
-      version_number: ${{ steps.build.outputs.version }}
-      branch_name: ${{ steps.branch.outputs.name }}
-    if: github.event_name != 'pull_request'
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      
-      - name: Remove suffix from Cmakelists.txt file
+      - uses: actions/checkout@v6
+
+      - name: Drop the develop suffix
         run: |
-          ESCAPED_REPLACE_RELEASE=$(printf '%s\n' 'VISOR_PRERELEASE ""' | sed -e 's/[\/&]/\\&/g')
-          sed -i -e "s/VISOR_PRERELEASE \"-develop\"/$ESCAPED_REPLACE_RELEASE/g" CMakeLists.txt
+          sed -i 's/set(VISOR_PRERELEASE "-develop")/set(VISOR_PRERELEASE "")/' CMakeLists.txt
+          grep -q 'set(VISOR_PRERELEASE "")' CMakeLists.txt
 
-      - name: Create Build Environment
-        run: cmake -E make_directory ${{github.workspace}}/build
+      - name: Read the version
+        id: version
+        run: |
+          VERSION_ONLY=1 cmake -S . -B build
+          version=$(cat build/VERSION)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::CMakeLists.txt gives version '$version', not MAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Get Conan
-        id: conan
-        uses: turtlebrowser/get-conan@c171f295f3f507360ee018736a6608731aa2109d #v1.2
-
-      - name: Configure CMake to generate VERSION
-        shell: bash
-        working-directory: ${{github.workspace}}/build
-        run: cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=./cmake/conan_provider.cmake
-
-      - name: Get VERSION
-        id: build
-        run: echo "VERSION=`cat ${{github.workspace}}/build/VERSION`" >> $GITHUB_ENV
-
-      - name: Get branch name
-        id: branch
-        shell: bash
-        run: echo "BRANCH_NAME=$(echo ${GITHUB_REF#refs/heads/} | tr / -)" >> $GITHUB_ENV
-
-      - name: Persist to workspace
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: workspace
-          path: ./
-          retention-days: 1
-          
   release:
-    needs: [ unit-tests ]
+    needs: [ unit-tests, version ]
     runs-on: ubuntu-latest
-    # if this is a push into one of our main branches (rather than just a pull request), we will also package
-    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: v${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-          
-      - name: Remove suffix from Cmakelists.txt file
-        run: |
-          ESCAPED_REPLACE_RELEASE=$(printf '%s\n' 'VISOR_PRERELEASE ""' | sed -e 's/[\/&]/\\&/g')
-          sed -i -e "s/VISOR_PRERELEASE \"-develop\"/$ESCAPED_REPLACE_RELEASE/g" CMakeLists.txt
 
-      - name: Create Build Environment
-        run: cmake -E make_directory ${{github.workspace}}/build
-
-      - name: Get Conan
-        id: conan
-        uses: turtlebrowser/get-conan@c171f295f3f507360ee018736a6608731aa2109d #v1.2
-
-      - name: Configure CMake to generate VERSION
-        shell: bash
-        working-directory: ${{github.workspace}}/build
-        run: cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=./cmake/conan_provider.cmake
-        
-      - name: Set variables
+      - name: Create or update the draft release
         run: |
-          echo "LAST_TAG=`git tag --sort=committerdate | tail -1`" >> $GITHUB_ENV
-          echo "TAG=v`cat ${{github.workspace}}/build/VERSION`" >> $GITHUB_ENV
-          echo "VERSION=`cat ${{github.workspace}}/build/VERSION`" >> $GITHUB_ENV
-        
-      - name: Generate release changelog
-        run: |
-          echo "# What's new" > changelog.md
-          git log ${{ env.LAST_TAG }}..HEAD --pretty=format:"$ad- %s [%an]" >> changelog.md
-          sed -i -e "s/- /• /g" changelog.md
-          
-      - name: Post pktvisor changelog in slack channel
-        run: |
-          curl -d "text=:mega: *Pktvisor release reporter* :mega:
-          $(cat changelog.md)" -d "channel=C041B9204CF" -H "Authorization: Bearer ${{secrets.SLACK_APP_TOKEN}}" -X POST https://slack.com/api/chat.postMessage          
+          state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo missing)
+          if [ "$state" = false ]; then
+            echo "::error::$TAG is already published. Bump the version in CMakeLists.txt before merging to master."
+            exit 1
+          fi
+          if [ "$PUBLISH" != true ]; then
+            echo "Not a push to master: $TAG is not published yet, and no draft is created."
+            exit 0
+          fi
+          if [ "$state" = true ]; then
+            gh release edit "$TAG" --target "$GITHUB_SHA"
+            echo "The existing draft $TAG now points at $GITHUB_SHA."
+            exit 0
+          fi
+          # The highest version tag this commit contains, for the generated notes.
+          previous=$(git tag --merged HEAD --list 'v[0-9]*' --sort=-v:refname | head -1)
+          args=(--draft --target "$GITHUB_SHA" --title "$VERSION" --generate-notes)
+          if [ -n "$previous" ]; then
+            args+=(--notes-start-tag "$previous")
+          fi
+          gh release create "$TAG" "${args[@]}"
+          echo "Created the draft $TAG at $GITHUB_SHA, with notes since ${previous:-the first commit}."
 
-      - name: Create release
-        id: create_release
-        uses: actions/create-release@0cb9c9b65d5d1901c1f53e5e66eaf4afd303e70e # latest
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # This token is provided by Actions, you do not need to create your own token
-        with:
-          tag_name: ${{ env.TAG }}
-          release_name: ${{ env.VERSION }}
-          body_path: ${{github.workspace}}/changelog.md
-          draft: false
-          prerelease: false
-          
   build-win64:
     runs-on: windows-latest
     outputs:
       version_number: ${{ env.VERSION }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Drop the develop suffix
+        shell: bash
+        run: |
+          sed -i 's/set(VISOR_PRERELEASE "-develop")/set(VISOR_PRERELEASE "")/' CMakeLists.txt
+          grep -q 'set(VISOR_PRERELEASE "")' CMakeLists.txt
 
       - name: Create Build Environment
         run: cmake -E make_directory ${{github.workspace}}\build
@@ -190,7 +180,7 @@ jobs:
         shell: pwsh
         id: build
         run: |
-          $text = Get-Content ${{github.workspace}}\build\VERSION -Raw 
+          $text = Get-Content ${{github.workspace}}\build\VERSION -Raw
           echo "VERSION=$text" >> $env:GITHUB_ENV
 
       - name: Build
@@ -198,7 +188,7 @@ jobs:
         shell: bash
         # Execute the build.  You can specify a specific target with "--target <NAME>"
         run: cmake --build . --config $BUILD_TYPE -- -m
-      
+
       # TODO: Fix unit tests for windows platform
       #- name: Test
       #  working-directory: ${{github.workspace}}/build
@@ -206,14 +196,14 @@ jobs:
       #  # Execute tests defined by the CMake configuration.
       #  # See https://cmake.org/cmake/help/latest/manual/ctest.1.html for more detail
       #  run: ctest -C $BUILD_TYPE
-       
+
       - name: Debug artifacts
         shell: pwsh
         run: |
           Get-ChildItem -Force ${{github.workspace}}
           Get-ChildItem -Force ${{github.workspace}}\build
           Get-ChildItem -Force ${{github.workspace}}\build\bin
-                         
+
       - name: Persist to workspace
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -223,11 +213,13 @@ jobs:
             ${{github.workspace}}\build\bin\pktvisord.exe
             ${{github.workspace}}\golang\pkg\client\version.go
           retention-days: 1
-          
+
   build-cli-win64:
-    needs: [ build-win64, release ]
+    needs: [ build-win64, version, release ]
     runs-on: ubuntu-latest
-    steps:    
+    permissions:
+      contents: write
+    steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -235,12 +227,12 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: windows-build
-          
+
       - name: Debug artifacts
         shell: bash
         run: |
           ls -lha
-          
+
       - name: Debug artifacts
         shell: bash
         run: |
@@ -253,33 +245,160 @@ jobs:
           context: "."
           goos: windows
           file: "./Dockerfile"
-          
+
       - name: Debug artifacts
         shell: bash
         run: |
           mv ./pktvisor-cli pktvisor-cli.exe
           mv ./build/bin/pktvisord.exe ./pktvisord.exe
           mv ./build/bin/pktvisor-reader.exe ./pktvisor-reader.exe
-          
+
       - name: compacting windows binary
         run: |
           zip pktvisor-win64.zip pktvisor-cli.exe pktvisor-reader.exe pktvisord.exe
-          
-      - name: Upload win64 binary to latest release
-        shell: bash
+
+      - name: Attach the win64 zip to the draft release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.version.outputs.version }}
+        run: gh release upload "$TAG" pktvisor-win64.zip --clobber
+
+  package-amd64:
+    needs: [ version, release ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Drop the develop suffix
         run: |
-          chmod a+x ./docker/upload-gh-asset.sh
-          ./docker/upload-gh-asset.sh github_api_token=${{ secrets.BOT_TOKEN }} owner=netboxlabs repo=pktvisor tag=LATEST filename=./pktvisor-win64.zip
+          sed -i 's/set(VISOR_PRERELEASE "-develop")/set(VISOR_PRERELEASE "")/' CMakeLists.txt
+          grep -q 'set(VISOR_PRERELEASE "")' CMakeLists.txt
+
+      - name: Create Build Environment
+        run: cmake -E make_directory ${{github.workspace}}/build
+
+      - name: Setup Conan Cache
+        uses: actions/cache@v5
+        with:
+          path: ${{github.workspace}}/build/p/
+          key: conan-${{ runner.os }}-amd64-${{ hashFiles('conanfile.py', '*/conanfile.py') }}
+          restore-keys: conan-${{ runner.os }}-amd64-
+
+      - name: Build pktvisord + push symbol to backtrace.io
+        uses: ./.github/actions/build-cpp
+        with:
+          context: "."
+          build_type: "Release"
+          asan: "OFF"
+          bugsplat_key: ${{secrets.BUGSPLAT_KEY}}
+          bugsplat_symbol_url: ${{secrets.BUGSPLAT_SYMBOL_URL}}
+          # Upload symbols only for a build that ships.
+          bugsplat: ${{ env.PUBLISH }}
+          file: "./Dockerfile"
+          arch: "amd64"
+
+      - name: Build pktvisor-cli
+        uses: ./.github/actions/build-go
+        with:
+          context: "."
+          file: "./Dockerfile"
+          goarch: "amd64"
+
+      - name: Check the binaries are for x86-64
+        run: |
+          for f in pktvisord pktvisor-reader crashpad_handler pktvisor-cli; do
+            file -b "$f"
+            file -b "$f" | grep -q 'x86-64' || { echo "::error::$f is not an x86-64 binary"; exit 1; }
+          done
+
+      - name: compacting amd64 binary
+        run: |
+          zip pktvisor-amd64.zip pktvisor-cli pktvisor-reader pktvisord
+
+      - name: Attach the amd64 zip to the draft release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.version.outputs.version }}
+        run: gh release upload "$TAG" pktvisor-amd64.zip --clobber
+
+      - name: Login to Docker Hub
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Replace token
+        run: |
+          sed -i -e "s/CP_TOKEN/${{ secrets.CRASHPAD_TOKEN }}/g" docker/run.sh
+
+      - name: Replace escape url
+        run: |
+          REPLACE=${{ secrets.BUGSPLAT_CP_URL }}
+          ESCAPED_REPLACE=$(printf '%s\n' "$REPLACE" | sed -e 's/[\/&]/\\&/g')
+          sed -i -e "s/CP_URL/$ESCAPED_REPLACE/g" docker/run.sh
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: type=raw,value=${{ needs.version.outputs.version }}
+
+      # Pushed by digest only; merge-packages tags the amd64 and arm64 images together.
+      - name: Build the amd64 image
+        id: docker_build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: .
+          file: ./docker/Dockerfile.crashhandler
+          platforms: linux/amd64
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,"name=${{ env.IMAGE_NAME }}",push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
+
+      - name: Export digest
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.docker_build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        if: env.PUBLISH == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-release-amd64
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
 
   package-arm64:
-    needs: [ prebuild-package ]
+    needs: [ version, release ]
     runs-on: ubuntu-latest
-    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
     steps:
-      - name: Attach to workspace
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: workspace
+      - uses: actions/checkout@v6
+
+      - name: Drop the develop suffix
+        run: |
+          sed -i 's/set(VISOR_PRERELEASE "-develop")/set(VISOR_PRERELEASE "")/' CMakeLists.txt
+          grep -q 'set(VISOR_PRERELEASE "")' CMakeLists.txt
 
       - name: Create Build Environment
         run: cmake -E make_directory ${{github.workspace}}/build
@@ -301,59 +420,40 @@ jobs:
           bugsplat_symbol_url: ${{secrets.BUGSPLAT_SYMBOL_URL}}
           bugsplat: "false"
           file: "./Dockerfile"
+          arch: "arm64"
 
       - name: Build pktvisor-cli
         uses: ./.github/actions/build-go
         with:
           context: "."
-          goarch: arm64
           file: "./Dockerfile"
+          goarch: "arm64"
 
-      - name: Debug artifacts
-        run: ls -lha .
+      - name: Check the binaries are for aarch64
+        run: |
+          for f in pktvisord pktvisor-reader crashpad_handler pktvisor-cli; do
+            file -b "$f"
+            file -b "$f" | grep -q 'ARM aarch64' || { echo "::error::$f is not an aarch64 binary"; exit 1; }
+          done
 
       - name: compacting arm64 binary
         run: |
           zip pktvisor-arm64.zip pktvisor-cli pktvisor-reader pktvisord
-          
-      - name: Upload arm64 binary to latest release
-        run: |
-          chmod a+x ./docker/upload-gh-asset.sh
-          ./docker/upload-gh-asset.sh github_api_token=${{ secrets.BOT_TOKEN }} owner=netboxlabs repo=pktvisor tag=LATEST filename=./pktvisor-arm64.zip  
 
-      - name: Get branch name
-        shell: bash
-        run: echo "BRANCH_NAME=$(echo ${GITHUB_REF#refs/heads/} | tr / -)" >> $GITHUB_ENV
-
-      - name: Debug branch name
-        run: echo ${{ env.BRANCH_NAME }}
-
-      - name: Get VERSION
-        run: echo "VERSION=`cat ${{github.workspace}}/build/VERSION`" >> $GITHUB_ENV
-
-      - name: Debug version
-        run: echo ${{ env.VERSION }}
-
-      - name: Generate ref tag (master)
-        if: ${{ env.BRANCH_NAME == 'master' }}
-        run: |
-          echo "REF_TAG=latest" >> $GITHUB_ENV
-
-      - name: Debug ref tag
-        run: echo ${{ env.REF_TAG }}
+      - name: Attach the arm64 zip to the draft release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.version.outputs.version }}
+        run: gh release upload "$TAG" pktvisor-arm64.zip --clobber
 
       - name: Login to Docker Hub
+        if: env.PUBLISH == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-
-      - name: Set up Docker Buildx
-        id: buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Replace token
         run: |
@@ -365,99 +465,62 @@ jobs:
           ESCAPED_REPLACE=$(printf '%s\n' "$REPLACE" | sed -e 's/[\/&]/\\&/g')
           sed -i -e "s/CP_URL/$ESCAPED_REPLACE/g" docker/run.sh
 
-      - name: Build + push - pktvisor (multi-arch)
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: type=raw,value=${{ needs.version.outputs.version }}
+
+      # Pushed by digest only; merge-packages tags the amd64 and arm64 images together.
+      - name: Build the arm64 image
         id: docker_build
-        env:
-          IMAGE_NAME: netboxlabs/pktvisor
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: ./docker/Dockerfile.crashhandler
           platforms: linux/arm64
-          tags: ${{ env.IMAGE_NAME }}:latest, ${{ env.IMAGE_NAME }}:${{ env.VERSION }}
-          outputs: type=docker,dest=/tmp/arm64.tar
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,"name=${{ env.IMAGE_NAME }}",push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
 
-      - name: Load image
+      - name: Export digest
+        if: env.PUBLISH == 'true'
         env:
-          IMAGE_NAME: netboxlabs/pktvisor
+          DIGEST: ${{ steps.docker_build.outputs.digest }}
         run: |
-          docker load --input /tmp/arm64.tar
-          docker image ls -a
-          docker push ${{ env.IMAGE_NAME }}:latest
-          docker push ${{ env.IMAGE_NAME }}:${{ env.VERSION }}
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
 
+      - name: Upload digest
+        if: env.PUBLISH == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-release-arm64
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
 
-  package-amd64:
-    needs: [ prebuild-package ]
+  merge-packages:
+    needs: [ version, package-amd64, package-arm64 ]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
-    outputs:
-      release_version: ${{ env.VERSION }}
-    if: github.event_name != 'pull_request'
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - name: Attach to workspace
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - name: Download digests
+        uses: actions/download-artifact@v8
         with:
-          name: workspace
-
-      - name: Create Build Environment
-        run: cmake -E make_directory ${{github.workspace}}/build
-
-      - name: Setup Conan Cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ${{github.workspace}}/build/p/
-          key: conan-${{ runner.os }}-${{ hashFiles('conanfile.py', '*/conanfile.py') }}
-          restore-keys: conan-${{ runner.os }}-
-
-      - name: Build pktvisord + push symbol to backtrace.io
-        uses: ./.github/actions/build-cpp
-        with:
-          context: "."
-          build_type: "Release"
-          asan: "OFF"
-          bugsplat_key: ${{secrets.BUGSPLAT_KEY}}
-          bugsplat_symbol_url: ${{secrets.BUGSPLAT_SYMBOL_URL}}
-          bugsplat: "true"
-          file: "./Dockerfile"
-
-      - name: Build pktvisor-cli
-        uses: ./.github/actions/build-go
-        with:
-          context: "."
-          file: "./Dockerfile"
-
-      - name: Debug artifacts
-        run: ls -lha .
-        
-      - name: compacting amd64 binary
-        run: |
-          zip pktvisor-amd64.zip pktvisor-cli pktvisor-reader pktvisord
-          
-      - name: Upload amd64 binary to latest release
-        run: |
-          chmod a+x ./docker/upload-gh-asset.sh
-          ./docker/upload-gh-asset.sh github_api_token=${{ secrets.BOT_TOKEN }} owner=netboxlabs repo=pktvisor tag=LATEST filename=./pktvisor-amd64.zip 
-
-      - name: Get branch name
-        shell: bash
-        run: echo "BRANCH_NAME=$(echo ${GITHUB_REF#refs/heads/} | tr / -)" >> $GITHUB_ENV
-
-      - name: Debug branch name
-        run: echo ${{ env.BRANCH_NAME }}
-
-      - name: Get VERSION
-        run: echo "VERSION=`cat ${{github.workspace}}/build/VERSION`" >> $GITHUB_ENV
-
-      - name: Debug version
-        run: echo ${{ env.VERSION }}
-
-      - name: Generate ref tag (master)
-        if: ${{ env.BRANCH_NAME == 'master' }}
-        run: echo "REF_TAG=latest" >> $GITHUB_ENV
-
-      - name: Debug ref tag
-        run: echo ${{ env.REF_TAG }}
+          path: /tmp/digests
+          pattern: digests-release-*
+          merge-multiple: true
 
       - name: Login to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -466,39 +529,29 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        id: buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        
-      - name: Replace token
-        run: |
-          sed -i -e "s/CP_TOKEN/${{ secrets.CRASHPAD_TOKEN }}/g" docker/run.sh
 
-      - name: Replace escape url
+      - name: Tag the amd64 and arm64 images as one
+        working-directory: /tmp/digests
         run: |
-          REPLACE=${{ secrets.BUGSPLAT_CP_URL }}
-          ESCAPED_REPLACE=$(printf '%s\n' "$REPLACE" | sed -e 's/[\/&]/\\&/g')
-          sed -i -e "s/CP_URL/$ESCAPED_REPLACE/g" docker/run.sh
+          refs=()
+          for digest in *; do
+            refs+=("$IMAGE_NAME@sha256:$digest")
+          done
+          if [ "${#refs[@]}" -ne 2 ]; then
+            echo "::error::expected 2 image digests, found ${#refs[@]}"
+            exit 1
+          fi
+          docker buildx imagetools create -t "$IMAGE_NAME:$VERSION" -t "$IMAGE_NAME:latest" "${refs[@]}"
 
-      - name: Build + push - pktvisor (multi-arch)
-        env:
-          IMAGE_NAME: netboxlabs/pktvisor
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          builder: ${{ steps.buildx.outputs.name }}
-          context: .
-          file: ./docker/Dockerfile.crashhandler
-          platforms: linux/amd64
-          tags: ${{ env.IMAGE_NAME }}:latest,  ${{ env.IMAGE_NAME }}:${{ env.VERSION }}
-          outputs: type=docker,dest=/tmp/amd64.tar
-
-      - name: Load image
-        env:
-          IMAGE_NAME: netboxlabs/pktvisor
+      - name: Check both tags hold amd64 and arm64
         run: |
-          docker load --input /tmp/amd64.tar
-          docker image ls -a
-          docker push ${{ env.IMAGE_NAME }}:latest
-          docker push ${{ env.IMAGE_NAME }}:${{ env.VERSION }}
+          for tag in "$VERSION" latest; do
+            platforms=$(docker buildx imagetools inspect --raw "$IMAGE_NAME:$tag" \
+              | jq -r '[.manifests[].platform | select(.os != "unknown") | "\(.os)/\(.architecture)"] | sort | join(",")')
+            echo "$IMAGE_NAME:$tag: $platforms"
+            if [ "$platforms" != "linux/amd64,linux/arm64" ]; then
+              echo "::error::$IMAGE_NAME:$tag holds $platforms, not linux/amd64 and linux/arm64"
+              exit 1
+            fi
+          done
