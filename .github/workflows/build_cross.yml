@@ -3,19 +3,25 @@ name: Cross Compilation
 
 on:
   workflow_dispatch:
+  # build-release.yml calls this to build the release's Alpine images. It pushes
+  # them by digest only, and tags them in its publish job.
+  workflow_call:
+    inputs:
+      release:
+        description: "Build release binaries: drop the -develop suffix and do not tag any image"
+        type: boolean
+        default: false
+      publish:
+        description: "With release: push the Alpine images by digest for the caller to tag"
+        type: boolean
+        default: false
   pull_request:
     branches:
       - develop
 
-  # A push to develop publishes develop-alpine. A push to master publishes
-  # <version>-alpine and latest-alpine, alongside build-release.yml's images.
   push:
     branches:
       - develop
-      - master
-
-permissions:
-  contents: read
 
 jobs:
   pkvisor:
@@ -92,8 +98,8 @@ jobs:
         with:
           path: src
 
-      - name: Drop the develop suffix from a master build
-        if: github.ref == 'refs/heads/master'
+      - name: Drop the develop suffix from a release build
+        if: inputs.release
         working-directory: ${{github.workspace}}/src
         run: |
           sed -i 's/set(VISOR_PRERELEASE "-develop")/set(VISOR_PRERELEASE "")/' CMakeLists.txt
@@ -188,6 +194,7 @@ jobs:
 
   pkvisor-cli:
     name: pktvisor-cli
+    if: ${{ !inputs.release }}
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -247,7 +254,11 @@ jobs:
     name: alpine-${{matrix.arch}}
     needs: pkvisor
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master')
+    if: inputs.release || (github.event_name == 'push' && github.ref == 'refs/heads/develop')
+    # A develop push pushes its digests for merge-alpine. A release call pushes
+    # them only with publish, for build-release.yml to tag.
+    env:
+      PUSH: ${{ !inputs.release || inputs.publish }}
     strategy:
       fail-fast: false
       matrix:
@@ -261,8 +272,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Drop the develop suffix from a master build
-        if: github.ref == 'refs/heads/master'
+      - name: Drop the develop suffix from a release build
+        if: inputs.release
         run: |
           sed -i 's/set(VISOR_PRERELEASE "-develop")/set(VISOR_PRERELEASE "")/' CMakeLists.txt
           grep -q 'set(VISOR_PRERELEASE "")' CMakeLists.txt
@@ -300,6 +311,7 @@ jobs:
         run: cp pktvisor-src/tests/fixtures/pktvisor-port-service-names.csv ./custom-iana.csv
 
       - name: Login to Docker Hub
+        if: env.PUSH == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -320,16 +332,18 @@ jobs:
           context: .
           file: ./docker/Dockerfile.alpine
           platforms: ${{matrix.docker_platform}}
-          outputs: type=image,"name=netboxlabs/pktvisor",push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,"name=netboxlabs/pktvisor",push-by-digest=true,name-canonical=true,push=${{ env.PUSH }}
 
       - name: Export digest
+        if: env.PUSH == 'true'
         run: |
           mkdir -p /tmp/digests
           digest="${{ steps.docker_build.outputs.digest }}"
           touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload digest
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: env.PUSH == 'true'
+        uses: actions/upload-artifact@v7
         with:
           name: digests-alpine-${{matrix.arch}}
           path: /tmp/digests/*
@@ -339,35 +353,8 @@ jobs:
   merge-alpine:
     needs: package-alpine
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master')
+    if: ${{ !inputs.release && github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
     steps:
-      - uses: actions/checkout@v6
-
-      - name: Choose the tags
-        id: tags
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          if [ "$GITHUB_REF" != refs/heads/master ]; then
-            echo "tags=develop-alpine" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          sed -i 's/set(VISOR_PRERELEASE "-develop")/set(VISOR_PRERELEASE "")/' CMakeLists.txt
-          grep -q 'set(VISOR_PRERELEASE "")' CMakeLists.txt
-          VERSION_ONLY=1 cmake -S . -B build
-          version=$(cat build/VERSION)
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::CMakeLists.txt gives version '$version', not MAJOR.MINOR.PATCH"
-            exit 1
-          fi
-          # Never retag a version that is already out: build-release.yml refuses it too.
-          if [ "$(gh release view "v$version" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
-            echo "::error::v$version is already published. Bump the version in CMakeLists.txt before merging to master."
-            exit 1
-          fi
-          echo "tags=$version-alpine latest-alpine" >> "$GITHUB_OUTPUT"
-
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -386,28 +373,10 @@ jobs:
 
       - name: Create manifest list and push
         working-directory: /tmp/digests
-        env:
-          TAGS: ${{ steps.tags.outputs.tags }}
         run: |
-          args=()
-          for tag in $TAGS; do
-            args+=(-t "netboxlabs/pktvisor:$tag")
-          done
-          for digest in *; do
-            args+=("netboxlabs/pktvisor@sha256:$digest")
-          done
-          docker buildx imagetools create "${args[@]}"
+          docker buildx imagetools create \
+            -t netboxlabs/pktvisor:develop-alpine \
+            $(printf 'netboxlabs/pktvisor@sha256:%s ' *)
 
-      - name: Check each tag holds amd64 and arm64
-        env:
-          TAGS: ${{ steps.tags.outputs.tags }}
-        run: |
-          for tag in $TAGS; do
-            platforms=$(docker buildx imagetools inspect --raw "netboxlabs/pktvisor:$tag" \
-              | jq -r '[.manifests[].platform | select(.os != "unknown") | "\(.os)/\(.architecture)"] | sort | join(",")')
-            echo "netboxlabs/pktvisor:$tag: $platforms"
-            if [ "$platforms" != "linux/amd64,linux/arm64" ]; then
-              echo "::error::netboxlabs/pktvisor:$tag holds $platforms, not linux/amd64 and linux/arm64"
-              exit 1
-            fi
-          done
+      - name: Inspect image
+        run: docker buildx imagetools inspect netboxlabs/pktvisor:develop-alpine

@@ -1,14 +1,16 @@
 name: Build-release
 
-# A push to master publishes a release:
+# A push to master publishes a release, from the publish job only, once the tests and
+# every build have passed:
 # - a draft GitHub release v<version>, with the amd64, arm64 and win64 zips attached;
-# - the netboxlabs/pktvisor:<version> and :latest images, each holding amd64 and arm64.
-#   build_cross.yml publishes the -alpine images from the same push.
+# - netboxlabs/pktvisor:<version> and :latest, each holding amd64 and arm64;
+# - netboxlabs/pktvisor:<version>-alpine and :latest-alpine, built by build_cross.yml.
+# The build jobs push images by digest only, so nothing is tagged until publish runs.
 # Publish the draft by hand once its notes are written.
 #
 # A pull request to master, or a manual run, builds the same binaries and images and
-# publishes nothing. Every run fails if v<version> is already published, so bump the
-# version in CMakeLists.txt before merging to master again.
+# publishes nothing. Every run, and the publish job again, fails if v<version> is
+# already published: bump the version in CMakeLists.txt before merging to master again.
 
 on:
   workflow_dispatch:
@@ -97,46 +99,25 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  release:
-    needs: [ unit-tests, version ]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      TAG: v${{ needs.version.outputs.version }}
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-
-      - name: Create or update the draft release
+      # Fails a release pull request that forgot the version bump before anything builds.
+      - name: Refuse a version that is already published
+        env:
+          TAG: v${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo missing)
+          if ! state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>&1); then
+            if [ "$state" != "release not found" ]; then
+              echo "::error::Could not look up the release $TAG: $state"
+              exit 1
+            fi
+            state=missing
+          fi
           if [ "$state" = false ]; then
             echo "::error::$TAG is already published. Bump the version in CMakeLists.txt before merging to master."
             exit 1
           fi
-          if [ "$PUBLISH" != true ]; then
-            echo "Not a push to master: $TAG is not published yet, and no draft is created."
-            exit 0
-          fi
-          if [ "$state" = true ]; then
-            gh release edit "$TAG" --target "$GITHUB_SHA"
-            echo "The existing draft $TAG now points at $GITHUB_SHA."
-            exit 0
-          fi
-          # The highest version tag this commit contains, for the generated notes.
-          previous=$(git tag --merged HEAD --list 'v[0-9]*' --sort=-v:refname | head -1)
-          args=(--draft --target "$GITHUB_SHA" --title "$VERSION" --generate-notes)
-          if [ -n "$previous" ]; then
-            args+=(--notes-start-tag "$previous")
-          fi
-          gh release create "$TAG" "${args[@]}"
-          echo "Created the draft $TAG at $GITHUB_SHA, with notes since ${previous:-the first commit}."
+          echo "$TAG is not published."
 
   build-win64:
     runs-on: windows-latest
@@ -215,10 +196,8 @@ jobs:
           retention-days: 1
 
   build-cli-win64:
-    needs: [ build-win64, version, release ]
+    needs: [ build-win64 ]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -257,19 +236,17 @@ jobs:
         run: |
           zip pktvisor-win64.zip pktvisor-cli.exe pktvisor-reader.exe pktvisord.exe
 
-      - name: Attach the win64 zip to the draft release
-        if: env.PUBLISH == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: v${{ needs.version.outputs.version }}
-        run: gh release upload "$TAG" pktvisor-win64.zip --clobber
+      - name: Keep the win64 zip for the publish job
+        uses: actions/upload-artifact@v7
+        with:
+          name: zip-win64
+          path: pktvisor-win64.zip
+          if-no-files-found: error
+          retention-days: 1
 
   package-amd64:
-    needs: [ version, release ]
+    needs: [ version ]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v6
 
@@ -319,13 +296,13 @@ jobs:
         run: |
           zip pktvisor-amd64.zip pktvisor-cli pktvisor-reader pktvisord
 
-      - name: Attach the amd64 zip to the draft release
-        if: env.PUBLISH == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: v${{ needs.version.outputs.version }}
-        run: gh release upload "$TAG" pktvisor-amd64.zip --clobber
+      - name: Keep the amd64 zip for the publish job
+        uses: actions/upload-artifact@v7
+        with:
+          name: zip-amd64
+          path: pktvisor-amd64.zip
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Login to Docker Hub
         if: env.PUBLISH == 'true'
@@ -358,7 +335,7 @@ jobs:
           images: ${{ env.IMAGE_NAME }}
           tags: type=raw,value=${{ needs.version.outputs.version }}
 
-      # Pushed by digest only; merge-packages tags the amd64 and arm64 images together.
+      # Pushed by digest only, untagged; the publish job tags it.
       - name: Build the amd64 image
         id: docker_build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -388,10 +365,8 @@ jobs:
           retention-days: 1
 
   package-arm64:
-    needs: [ version, release ]
+    needs: [ version ]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v6
 
@@ -440,13 +415,13 @@ jobs:
         run: |
           zip pktvisor-arm64.zip pktvisor-cli pktvisor-reader pktvisord
 
-      - name: Attach the arm64 zip to the draft release
-        if: env.PUBLISH == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: v${{ needs.version.outputs.version }}
-        run: gh release upload "$TAG" pktvisor-arm64.zip --clobber
+      - name: Keep the arm64 zip for the publish job
+        uses: actions/upload-artifact@v7
+        with:
+          name: zip-arm64
+          path: pktvisor-arm64.zip
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Login to Docker Hub
         if: env.PUBLISH == 'true'
@@ -479,7 +454,7 @@ jobs:
           images: ${{ env.IMAGE_NAME }}
           tags: type=raw,value=${{ needs.version.outputs.version }}
 
-      # Pushed by digest only; merge-packages tags the amd64 and arm64 images together.
+      # Pushed by digest only, untagged; the publish job tags it.
       - name: Build the arm64 image
         id: docker_build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -508,19 +483,83 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  merge-packages:
-    needs: [ version, package-amd64, package-arm64 ]
+  alpine:
+    needs: [ version ]
+    uses: ./.github/workflows/build_cross.yml
+    with:
+      release: true
+      publish: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+    secrets: inherit
+
+  # The only job that publishes. A re-run of any build job re-runs this one too,
+  # so the published check below always runs right before anything is written.
+  publish:
+    needs: [ unit-tests, version, build-cli-win64, package-amd64, package-arm64, alpine ]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      TAG: v${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - name: Download digests
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download the zips
         uses: actions/download-artifact@v8
         with:
-          path: /tmp/digests
+          path: dist
+          pattern: zip-*
+          merge-multiple: true
+
+      - name: Download the image digests
+        uses: actions/download-artifact@v8
+        with:
+          path: /tmp/digests/release
           pattern: digests-release-*
           merge-multiple: true
+
+      - name: Download the Alpine image digests
+        uses: actions/download-artifact@v8
+        with:
+          path: /tmp/digests/alpine
+          pattern: digests-alpine-*
+          merge-multiple: true
+
+      - name: Create or update the draft release
+        run: |
+          if ! state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>&1); then
+            if [ "$state" != "release not found" ]; then
+              echo "::error::Could not look up the release $TAG: $state"
+              exit 1
+            fi
+            state=missing
+          fi
+          if [ "$state" = false ]; then
+            echo "::error::$TAG is already published. Bump the version in CMakeLists.txt before merging to master."
+            exit 1
+          fi
+          zips=(dist/pktvisor-amd64.zip dist/pktvisor-arm64.zip dist/pktvisor-win64.zip)
+          ls -l "${zips[@]}"
+          if [ "$state" = true ]; then
+            gh release upload "$TAG" "${zips[@]}" --clobber
+            gh release edit "$TAG" --target "$GITHUB_SHA"
+            echo "Updated the draft $TAG to $GITHUB_SHA."
+            exit 0
+          fi
+          # The highest version tag this commit contains, for the generated notes.
+          previous=$(git tag --merged HEAD --list 'v[0-9]*' --sort=-v:refname | head -1)
+          args=(--draft --target "$GITHUB_SHA" --title "$VERSION" --generate-notes)
+          if [ -n "$previous" ]; then
+            args+=(--notes-start-tag "$previous")
+          fi
+          gh release create "$TAG" "${zips[@]}" "${args[@]}"
+          echo "Created the draft $TAG at $GITHUB_SHA, with notes since ${previous:-the first commit}."
 
       - name: Login to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -531,22 +570,27 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Tag the amd64 and arm64 images as one
-        working-directory: /tmp/digests
+      - name: Tag the images
         run: |
-          refs=()
-          for digest in *; do
-            refs+=("$IMAGE_NAME@sha256:$digest")
-          done
-          if [ "${#refs[@]}" -ne 2 ]; then
-            echo "::error::expected 2 image digests, found ${#refs[@]}"
+          shopt -s nullglob
+          release=(/tmp/digests/release/*)
+          alpine=(/tmp/digests/alpine/*)
+          # Check both before tagging either, so a missing digest tags nothing.
+          if [ "${#release[@]}" -ne 2 ] || [ "${#alpine[@]}" -ne 2 ]; then
+            echo "::error::expected 2 image digests and 2 Alpine image digests, found ${#release[@]} and ${#alpine[@]}"
             exit 1
           fi
-          docker buildx imagetools create -t "$IMAGE_NAME:$VERSION" -t "$IMAGE_NAME:latest" "${refs[@]}"
+          # tag TAG TAG DIGEST_FILE DIGEST_FILE: tags the amd64 and arm64 digests as one image.
+          tag() {
+            docker buildx imagetools create -t "$IMAGE_NAME:$1" -t "$IMAGE_NAME:$2" \
+              "$IMAGE_NAME@sha256:$(basename "$3")" "$IMAGE_NAME@sha256:$(basename "$4")"
+          }
+          tag "$VERSION" latest "${release[@]}"
+          tag "$VERSION-alpine" latest-alpine "${alpine[@]}"
 
-      - name: Check both tags hold amd64 and arm64
+      - name: Check every tag holds amd64 and arm64
         run: |
-          for tag in "$VERSION" latest; do
+          for tag in "$VERSION" latest "$VERSION-alpine" latest-alpine; do
             platforms=$(docker buildx imagetools inspect --raw "$IMAGE_NAME:$tag" \
               | jq -r '[.manifests[].platform | select(.os != "unknown") | "\(.os)/\(.architecture)"] | sort | join(",")')
             echo "$IMAGE_NAME:$tag: $platforms"
