@@ -5,7 +5,8 @@ name: Build-release
 # - a draft GitHub release v<version>, with the amd64, arm64 and win64 zips attached;
 # - netboxlabs/pktvisor:<version> and :latest, each holding amd64 and arm64;
 # - netboxlabs/pktvisor:<version>-alpine and :latest-alpine, built by build_cross.yml.
-# The build jobs push images by digest only, so nothing is tagged until publish runs.
+# The build jobs push images by digest only and upload no symbols, so nothing is
+# released until publish runs.
 # Publish the draft by hand once its notes are written.
 #
 # A pull request to master, or a manual run, builds the same binaries and images and
@@ -235,8 +236,7 @@ jobs:
           retention-days: 7
 
   package-amd64:
-    # Waits for the tests because it uploads the symbols for the version.
-    needs: [ unit-tests, version ]
+    needs: [ version ]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -256,17 +256,8 @@ jobs:
           key: conan-${{ runner.os }}-amd64-${{ hashFiles('conanfile.py', '*/conanfile.py') }}
           restore-keys: conan-${{ runner.os }}-amd64-
 
-      # This job uploads symbols for the version, so it checks for itself: a re-run
-      # of only this job does not re-run the version job.
-      - name: Refuse a published version or an older commit
-        if: env.PUBLISH == 'true'
-        uses: ./.github/actions/release-guard
-        with:
-          version: ${{ needs.version.outputs.version }}
-          require-tip: "true"
-          token: ${{ github.token }}
-
-      - name: Build pktvisord + push symbol to backtrace.io
+      # The publish job uploads the symbols, after its checks.
+      - name: Build pktvisord
         uses: ./.github/actions/build-cpp
         with:
           context: "."
@@ -274,8 +265,7 @@ jobs:
           asan: "OFF"
           bugsplat_key: ${{secrets.BUGSPLAT_KEY}}
           bugsplat_symbol_url: ${{secrets.BUGSPLAT_SYMBOL_URL}}
-          # Upload symbols only for a build that ships.
-          bugsplat: ${{ env.PUBLISH }}
+          bugsplat: "false"
           file: "./Dockerfile"
           arch: "amd64"
 
@@ -492,8 +482,8 @@ jobs:
       publish: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
     secrets: inherit
 
-  # The only job that tags images or writes the release. A re-run of any build job
-  # re-runs this one too, so its guard runs right before anything is written.
+  # The only job that uploads symbols, tags images or writes the release. A re-run of
+  # any build job re-runs this one too, so its guards run right before the writes.
   publish:
     needs: [ unit-tests, version, build-cli-win64, package-amd64, package-arm64, alpine ]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
@@ -556,12 +546,28 @@ jobs:
       # Right before the writes, to keep the window in which a draft could be
       # published by hand as short as possible.
       - name: Refuse a published version or an older commit
-        id: guard
         uses: ./.github/actions/release-guard
         with:
           version: ${{ needs.version.outputs.version }}
           require-tip: "true"
           token: ${{ github.token }}
+
+      # From the pktvisord in the amd64 zip, which is the file the build made.
+      # Uploaded before any image is tagged: a failure here changes nothing public.
+      - name: Upload the amd64 symbols
+        env:
+          BUGSPLAT_KEY: ${{ secrets.BUGSPLAT_KEY }}
+          BUGSPLAT_SYMBOL_URL: ${{ secrets.BUGSPLAT_SYMBOL_URL }}
+        run: |
+          mkdir -p /tmp/symbols
+          cd /tmp/symbols
+          unzip -o "$GITHUB_WORKSPACE/dist/pktvisor-amd64.zip" pktvisord
+          curl -sSfL -o dump_syms https://github.com/orb-community/CrashpadTools/raw/main/linux/dump_syms
+          curl -sSfL -o symupload https://github.com/orb-community/CrashpadTools/raw/main/linux/symupload
+          chmod a+x dump_syms symupload
+          ./dump_syms pktvisord > pktvisor.sym
+          head -1 pktvisor.sym
+          ./symupload -k "$BUGSPLAT_KEY" pktvisor.sym "${BUGSPLAT_SYMBOL_URL}amd64${VERSION}" 2>/dev/null
 
       - name: Tag the images
         run: |
@@ -586,6 +592,15 @@ jobs:
               exit 1
             fi
           done
+
+      # Checked again: tagging took a while, and the draft or master may have moved.
+      - name: Refuse a published version or an older commit, again
+        id: guard
+        uses: ./.github/actions/release-guard
+        with:
+          version: ${{ needs.version.outputs.version }}
+          require-tip: "true"
+          token: ${{ github.token }}
 
       # Last, so a draft that points at master's tip always comes with its images
       # tagged: a failure before this leaves no new draft.
