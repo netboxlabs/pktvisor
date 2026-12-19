@@ -7,7 +7,10 @@ name: Build-release
 # - netboxlabs/pktvisor:<version>-alpine and :latest-alpine, built by build_cross.yml.
 # The build jobs push images by digest only and upload no symbols, so nothing is
 # released until publish runs.
-# Publish the draft by hand once its notes are written.
+# Publish the draft by hand once its notes are written, and only when:
+# - the Build-release run for the tip of master passed;
+# - there is one draft v<version>, it targets that commit, and it has the three zips;
+# - `docker buildx imagetools inspect` shows amd64 and arm64 for the four tags.
 #
 # A pull request to master, or a manual run, builds the same binaries and images and
 # publishes nothing. A push or a pull request fails if v<version> is already published:
@@ -376,7 +379,7 @@ jobs:
           key: conan-${{ runner.os }}-arm64-${{ hashFiles('conanfile.py', '*/conanfile.py') }}
           restore-keys: conan-${{ runner.os }}-arm64-
 
-      - name: Build pktvisord + push symbol to backtrace.io
+      - name: Build pktvisord
         uses: ./.github/actions/build-cpp
         with:
           context: "."
@@ -534,6 +537,19 @@ jobs:
             exit 1
           fi
 
+      # From the pktvisord in the amd64 zip, which is the file the build made. Written
+      # here and uploaded after the guard, so the guard runs right before the upload.
+      - name: Write the amd64 symbols
+        run: |
+          mkdir -p /tmp/symbols
+          cd /tmp/symbols
+          unzip -o "$GITHUB_WORKSPACE/dist/pktvisor-amd64.zip" pktvisord
+          curl -sSfL -o dump_syms https://github.com/orb-community/CrashpadTools/raw/main/linux/dump_syms
+          curl -sSfL -o symupload https://github.com/orb-community/CrashpadTools/raw/main/linux/symupload
+          chmod a+x dump_syms symupload
+          ./dump_syms pktvisord > pktvisor.sym
+          head -1 pktvisor.sym
+
       - name: Login to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -552,22 +568,13 @@ jobs:
           require-tip: "true"
           token: ${{ github.token }}
 
-      # From the pktvisord in the amd64 zip, which is the file the build made.
-      # Uploaded before any image is tagged: a failure here changes nothing public.
+      # Before any image is tagged: a failure here changes nothing public.
       - name: Upload the amd64 symbols
+        working-directory: /tmp/symbols
         env:
           BUGSPLAT_KEY: ${{ secrets.BUGSPLAT_KEY }}
           BUGSPLAT_SYMBOL_URL: ${{ secrets.BUGSPLAT_SYMBOL_URL }}
-        run: |
-          mkdir -p /tmp/symbols
-          cd /tmp/symbols
-          unzip -o "$GITHUB_WORKSPACE/dist/pktvisor-amd64.zip" pktvisord
-          curl -sSfL -o dump_syms https://github.com/orb-community/CrashpadTools/raw/main/linux/dump_syms
-          curl -sSfL -o symupload https://github.com/orb-community/CrashpadTools/raw/main/linux/symupload
-          chmod a+x dump_syms symupload
-          ./dump_syms pktvisord > pktvisor.sym
-          head -1 pktvisor.sym
-          ./symupload -k "$BUGSPLAT_KEY" pktvisor.sym "${BUGSPLAT_SYMBOL_URL}amd64${VERSION}" 2>/dev/null
+        run: ./symupload -k "$BUGSPLAT_KEY" pktvisor.sym "${BUGSPLAT_SYMBOL_URL}amd64${VERSION}" 2>/dev/null
 
       - name: Tag the images
         run: |

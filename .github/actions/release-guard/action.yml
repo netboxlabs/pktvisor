@@ -29,28 +29,28 @@ runs:
         GH_TOKEN: ${{ inputs.token }}
         GH_REPO: ${{ github.repository }}
       run: |
-        # Only "release not found" means missing: any other error stops the run.
-        if ! found=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>&1); then
-          if [ "$found" != "release not found" ]; then
-            echo "::error::Could not look up the release $TAG: $found"
-            exit 1
-          fi
-          found=missing
+        # The REST list, not gh release view: since gh 2.96 that answers "release not
+        # found" when one of its two lookups fails, so an API error read as missing.
+        err=$(mktemp)
+        if ! found=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | .draft' 2>"$err"); then
+          echo "::error::Could not list the releases: $(cat "$err")"
+          exit 1
         fi
         case "$found" in
-          missing) state=missing ;;
+          "") state=missing ;;
           true) state=draft ;;
           false)
             message="$TAG is already published. Bump the version in CMakeLists.txt before merging to master."
             if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-              echo "::warning::$message This manual run builds and publishes nothing."
+              echo "::warning::$message This manual run still builds, but publishes nothing."
               state=published
             else
               echo "::error::$message"
               exit 1
             fi ;;
           *)
-            echo "::error::Unexpected answer looking up $TAG: $found"
+            echo "::error::There is more than one release for $TAG. Keep one and re-run."
             exit 1 ;;
         esac
         if [ "$REQUIRE_TIP" = true ]; then
