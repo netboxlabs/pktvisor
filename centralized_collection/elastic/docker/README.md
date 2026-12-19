@@ -10,6 +10,8 @@ This directory contains:
 ## docker-compose
 The docker-compose file has elastisearch, kibana, grafana, and 2 demo pktvisor containers forwarding to elasticsearch via an in-built telegraf
 
+Elasticsearch runs with its security turned off, so Kibana, on port 5601, shows all indexed data without a login. Run this example on localhost or a trusted network only.
+
 ## how to:
 ```
 # assuming you're in this folder:
