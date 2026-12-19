@@ -101,7 +101,8 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # Fails a release pull request that forgot the version bump before anything builds.
+      # Fails a release pull request that forgot the version bump early: the package
+      # and Alpine builds wait for this job.
       - name: Refuse a version that is already published
         uses: ./.github/actions/release-guard
         with:
@@ -552,7 +553,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # Last step before the writes, to keep the window in which the draft could be
+      # Right before the writes, to keep the window in which a draft could be
       # published by hand as short as possible.
       - name: Refuse a published version or an older commit
         id: guard
@@ -561,28 +562,6 @@ jobs:
           version: ${{ needs.version.outputs.version }}
           require-tip: "true"
           token: ${{ github.token }}
-
-      - name: Create or update the draft release
-        env:
-          STATE: ${{ steps.guard.outputs.state }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          zips=(dist/pktvisor-amd64.zip dist/pktvisor-arm64.zip dist/pktvisor-win64.zip)
-          if [ "$STATE" = draft ]; then
-            gh release upload "$TAG" "${zips[@]}" --clobber
-            gh release edit "$TAG" --target "$GITHUB_SHA"
-            echo "Updated the draft $TAG to $GITHUB_SHA."
-            exit 0
-          fi
-          # The highest version tag this commit contains, for the generated notes.
-          previous=$(git tag --merged HEAD --list 'v[0-9]*' --sort=-v:refname | head -1)
-          args=(--draft --target "$GITHUB_SHA" --title "$VERSION" --generate-notes)
-          if [ -n "$previous" ]; then
-            args+=(--notes-start-tag "$previous")
-          fi
-          gh release create "$TAG" "${zips[@]}" "${args[@]}"
-          echo "Created the draft $TAG at $GITHUB_SHA, with notes since ${previous:-the first commit}."
 
       - name: Tag the images
         run: |
@@ -607,3 +586,27 @@ jobs:
               exit 1
             fi
           done
+
+      # Last, so a draft that points at master's tip always comes with its images
+      # tagged: a failure before this leaves no new draft.
+      - name: Create or update the draft release
+        env:
+          STATE: ${{ steps.guard.outputs.state }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          zips=(dist/pktvisor-amd64.zip dist/pktvisor-arm64.zip dist/pktvisor-win64.zip)
+          if [ "$STATE" = draft ]; then
+            gh release upload "$TAG" "${zips[@]}" --clobber
+            gh release edit "$TAG" --target "$GITHUB_SHA"
+            echo "Updated the draft $TAG to $GITHUB_SHA."
+            exit 0
+          fi
+          # The highest version tag this commit contains, for the generated notes.
+          previous=$(git tag --merged HEAD --list 'v[0-9]*' --sort=-v:refname | head -1)
+          args=(--draft --target "$GITHUB_SHA" --title "$VERSION" --generate-notes)
+          if [ -n "$previous" ]; then
+            args+=(--notes-start-tag "$previous")
+          fi
+          gh release create "$TAG" "${zips[@]}" "${args[@]}"
+          echo "Created the draft $TAG at $GITHUB_SHA, with notes since ${previous:-the first commit}."
