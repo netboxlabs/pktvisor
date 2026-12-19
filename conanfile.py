@@ -22,6 +22,7 @@ class Pktvisor(ConanFile):
         self.requires("opentelemetry-cpp/1.26.0")
         self.requires("pcapplusplus/25.05")
         self.requires("protobuf/6.33.5")
+        self.requires("re2/20251105")
         self.requires("sigslot/1.2.3")
         self.requires("spdlog/1.17.0")
         self.requires("uvw/3.4.0")

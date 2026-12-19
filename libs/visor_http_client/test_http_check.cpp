@@ -55,6 +55,29 @@ TEST_CASE("BodyCheck substring AND regex", "[http][check]")
     CHECK_THROWS_AS(BodyCheck::compile("", "(unclosed"), std::invalid_argument);
 }
 
+TEST_CASE("Body and header checks match a long body with RE2 byte by byte", "[http][check]")
+{
+    // a match across a whole body of a mebibyte: a recursive matcher overflows a thread's stack long before that
+    const std::string body = "ok" + std::string(1 << 20, 'x');
+    CHECK(BodyCheck::compile("", "ok.*").matches(body));
+    CHECK_FALSE(BodyNegativeCheck::compile("", "ok.*x$").matches(body));
+    std::vector<std::pair<std::string, std::string>> headers{{"Server", "nginx " + std::string(1 << 16, 'v')}};
+    CHECK_FALSE(HeaderMatchers::compile({{"server", "nginx.*v$"}}, {}).matches(headers));
+
+    // a body of any bytes, valid UTF-8 or not, and a dot that takes one byte
+    CHECK(BodyCheck::compile("", "ok").matches("\xff\xfe ok \xc3"));
+    CHECK(BodyCheck::compile("", "caf\xc3\xa9").matches("un caf\xc3\xa9"));
+    CHECK(BodyCheck::compile("", "^..$").matches("\xc3\xa9"));
+
+    CHECK(BodyCheck::compile("", std::string(10000, 'a')).configured());
+
+    // RE2 takes no backreferences or lookaround; the error names the field and leaves the pattern out
+    CHECK_THROWS_WITH(BodyCheck::compile("", "(a)\\1"), "expected_body_regex is not a valid RE2 regular expression");
+    CHECK_THROWS_WITH(BodyNegativeCheck::compile("", "a(?=b)"), "body_not_matches_regex is not a valid RE2 regular expression");
+    CHECK_THROWS_WITH(HeaderMatchers::compile({}, {{"X-Token", "(?<=a)b"}}),
+        "header value_regex is not a valid RE2 regular expression (header 'X-Token')");
+}
+
 TEST_CASE("parse_cert_expire_date", "[http][check]")
 {
     // date -u -j -f "%b %d %T %Y" "Aug 15 12:00:00 2026" +%s  => 1786795200 (verified macOS)
