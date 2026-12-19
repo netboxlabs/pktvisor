@@ -348,7 +348,7 @@ jobs:
           name: digests-alpine-${{matrix.arch}}
           path: /tmp/digests/*
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   merge-alpine:
     needs: package-alpine

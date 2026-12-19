@@ -1,0 +1,64 @@
+name: 'Release guard'
+description: >-
+  Fails when release v<version> is already published, or, with require-tip, when this
+  run's commit is no longer the tip of master (a re-run of an older run). A manual run
+  of a published version only gets a warning, since it publishes nothing.
+inputs:
+  version:
+    description: "The release version, MAJOR.MINOR.PATCH"
+    required: true
+  require-tip:
+    description: "Also fail unless this run's commit is the tip of master"
+    required: false
+    default: "false"
+  token:
+    description: "Token for the GitHub API; a read-only token sees a draft as missing"
+    required: true
+outputs:
+  state:
+    description: "missing or draft"
+    value: ${{ steps.check.outputs.state }}
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      env:
+        TAG: v${{ inputs.version }}
+        REQUIRE_TIP: ${{ inputs.require-tip }}
+        GH_TOKEN: ${{ inputs.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        # Only "release not found" means missing: any other error stops the run.
+        if ! found=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>&1); then
+          if [ "$found" != "release not found" ]; then
+            echo "::error::Could not look up the release $TAG: $found"
+            exit 1
+          fi
+          found=missing
+        fi
+        case "$found" in
+          missing) state=missing ;;
+          true) state=draft ;;
+          false)
+            message="$TAG is already published. Bump the version in CMakeLists.txt before merging to master."
+            if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+              echo "::warning::$message This manual run builds and publishes nothing."
+              state=published
+            else
+              echo "::error::$message"
+              exit 1
+            fi ;;
+          *)
+            echo "::error::Unexpected answer looking up $TAG: $found"
+            exit 1 ;;
+        esac
+        if [ "$REQUIRE_TIP" = true ]; then
+          tip=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq .object.sha)
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "::error::master is at $tip, not at this run's commit $GITHUB_SHA. Only the run for the tip of master may publish."
+            exit 1
+          fi
+        fi
+        echo "$TAG: $state"
+        echo "state=$state" >> "$GITHUB_OUTPUT"
