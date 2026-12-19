@@ -182,7 +182,7 @@ jobs:
             ${{github.workspace}}\build\bin\pktvisor-reader.exe
             ${{github.workspace}}\build\bin\pktvisord.exe
             ${{github.workspace}}\golang\pkg\client\version.go
-          retention-days: 1
+          retention-days: 7
 
   build-cli-win64:
     needs: [ build-win64 ]
@@ -234,7 +234,8 @@ jobs:
           retention-days: 7
 
   package-amd64:
-    needs: [ version ]
+    # Waits for the tests because it uploads the symbols for the version.
+    needs: [ unit-tests, version ]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -508,14 +509,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Refuse a published version or an older commit
-        id: guard
-        uses: ./.github/actions/release-guard
-        with:
-          version: ${{ needs.version.outputs.version }}
-          require-tip: "true"
-          token: ${{ github.token }}
-
       - name: Download the zips
         uses: actions/download-artifact@v8
         with:
@@ -537,6 +530,38 @@ jobs:
           pattern: digests-alpine-*
           merge-multiple: true
 
+      # Everything is checked before the first write, so a missing zip or digest
+      # changes neither the draft nor any image tag.
+      - name: Check the zips and digests
+        run: |
+          shopt -s nullglob
+          ls -l dist/pktvisor-amd64.zip dist/pktvisor-arm64.zip dist/pktvisor-win64.zip
+          release=(/tmp/digests/release/*)
+          alpine=(/tmp/digests/alpine/*)
+          if [ "${#release[@]}" -ne 2 ] || [ "${#alpine[@]}" -ne 2 ]; then
+            echo "::error::expected 2 image digests and 2 Alpine image digests, found ${#release[@]} and ${#alpine[@]}"
+            exit 1
+          fi
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Last step before the writes, to keep the window in which the draft could be
+      # published by hand as short as possible.
+      - name: Refuse a published version or an older commit
+        id: guard
+        uses: ./.github/actions/release-guard
+        with:
+          version: ${{ needs.version.outputs.version }}
+          require-tip: "true"
+          token: ${{ github.token }}
+
       - name: Create or update the draft release
         env:
           STATE: ${{ steps.guard.outputs.state }}
@@ -544,7 +569,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           zips=(dist/pktvisor-amd64.zip dist/pktvisor-arm64.zip dist/pktvisor-win64.zip)
-          ls -l "${zips[@]}"
           if [ "$STATE" = draft ]; then
             gh release upload "$TAG" "${zips[@]}" --clobber
             gh release edit "$TAG" --target "$GITHUB_SHA"
@@ -560,25 +584,10 @@ jobs:
           gh release create "$TAG" "${zips[@]}" "${args[@]}"
           echo "Created the draft $TAG at $GITHUB_SHA, with notes since ${previous:-the first commit}."
 
-      - name: Login to Docker Hub
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
       - name: Tag the images
         run: |
-          shopt -s nullglob
           release=(/tmp/digests/release/*)
           alpine=(/tmp/digests/alpine/*)
-          # Check both before tagging either, so a missing digest tags nothing.
-          if [ "${#release[@]}" -ne 2 ] || [ "${#alpine[@]}" -ne 2 ]; then
-            echo "::error::expected 2 image digests and 2 Alpine image digests, found ${#release[@]} and ${#alpine[@]}"
-            exit 1
-          fi
           # tag TAG TAG DIGEST_FILE DIGEST_FILE: tags the amd64 and arm64 digests as one image.
           tag() {
             docker buildx imagetools create -t "$IMAGE_NAME:$1" -t "$IMAGE_NAME:$2" \
