@@ -2,7 +2,9 @@
 #
 function validateParams() {
   echo "========================= Checking parameters ========================="
-  [[ -z $INPUT_BUGSPLAT_SYMBOL_URL ]] && echo "Bugsplat symbol url is required" && exit 1 || echo "Bugsplat symbol url pŕesent"
+  if [ "$INPUT_BUGSPLAT" == "true" ]; then
+    [[ -z $INPUT_BUGSPLAT_SYMBOL_URL ]] && echo "Bugsplat symbol url is required" && exit 1 || echo "Bugsplat symbol url pŕesent"
+  fi
 }
 
 function build() {
@@ -66,9 +68,15 @@ function publishToBugsplat() {
   echo "========================= Publishing symbol to bugsplat ========================="
   cd /pktvisor-src/build/
   if [ "$INPUT_BUGSPLAT" == "true" ]; then
-  wget https://github.com/orb-community/CrashpadTools/raw/main/linux/dump_syms
+  # The tools come from a fixed commit, checked against their hashes.
+  TOOLS=https://github.com/orb-community/CrashpadTools/raw/36a82134b00176fdec5d4ff9c52f026b0800b3a3/linux
+  wget "$TOOLS/dump_syms"
+  wget "$TOOLS/symupload"
+  printf '%s  %s\n' \
+    e09db4e63e918414358587e9496d27fdffd28232994b2d9bbeb357985b29234f dump_syms \
+    16524729218a614cf2da24bd8e6aeeb34a1cc72de5e6a83904003fa1e801bc24 symupload |
+    sha256sum -c - || exit 1
   chmod a+x ./dump_syms
-  wget https://github.com/orb-community/CrashpadTools/raw/main/linux/symupload
   chmod a+x ./symupload
   ./dump_syms /github/workspace/pktvisord > pktvisor.sym
   PKTVISOR_VERSION=$(cat VERSION)
