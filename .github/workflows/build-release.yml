@@ -303,11 +303,14 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      # Only an image that is pushed needs the Crashpad settings.
       - name: Replace token
+        if: env.PUBLISH == 'true'
         run: |
           sed -i -e "s/CP_TOKEN/${{ secrets.CRASHPAD_TOKEN }}/g" docker/run.sh
 
       - name: Replace escape url
+        if: env.PUBLISH == 'true'
         run: |
           REPLACE=${{ secrets.BUGSPLAT_CP_URL }}
           ESCAPED_REPLACE=$(printf '%s\n' "$REPLACE" | sed -e 's/[\/&]/\\&/g')
@@ -420,11 +423,14 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      # Only an image that is pushed needs the Crashpad settings.
       - name: Replace token
+        if: env.PUBLISH == 'true'
         run: |
           sed -i -e "s/CP_TOKEN/${{ secrets.CRASHPAD_TOKEN }}/g" docker/run.sh
 
       - name: Replace escape url
+        if: env.PUBLISH == 'true'
         run: |
           REPLACE=${{ secrets.BUGSPLAT_CP_URL }}
           ESCAPED_REPLACE=$(printf '%s\n' "$REPLACE" | sed -e 's/[\/&]/\\&/g')
