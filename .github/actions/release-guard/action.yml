@@ -1,8 +1,9 @@
 name: 'Release guard'
 description: >-
-  Fails when release v<version> is already published, or, with require-tip, when this
-  run's commit is no longer the tip of master (a re-run of an older run). A manual run
-  of a published version only gets a warning, since it publishes nothing.
+  Fails when release v<version> is already published or its git tag exists, or, with
+  require-tip, when this run's commit is no longer the tip of master (a re-run of an
+  older run). A manual run of a published version only gets a warning, since it
+  publishes nothing.
 inputs:
   version:
     description: "The release version, MAJOR.MINOR.PATCH"
@@ -16,7 +17,7 @@ inputs:
     required: true
 outputs:
   state:
-    description: "missing or draft"
+    description: "missing or draft; published on a manual run of a published version"
     value: ${{ steps.check.outputs.state }}
 runs:
   using: composite
@@ -40,19 +41,33 @@ runs:
         case "$found" in
           "") state=missing ;;
           true) state=draft ;;
-          false)
-            message="$TAG is already published. Bump the version in CMakeLists.txt before merging to master."
-            if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-              echo "::warning::$message This manual run still builds, but publishes nothing."
-              state=published
-            else
-              echo "::error::$message"
-              exit 1
-            fi ;;
+          false) state=published ;;
           *)
             echo "::error::There is more than one release for $TAG. Keep one and re-run."
             exit 1 ;;
         esac
+        # A release created for an existing tag keeps that tag's commit, whatever the
+        # target: a tag left by a deleted release, or pushed by hand, counts as published.
+        message=
+        if tagged=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha 2>"$err"); then
+          message="The tag $TAG already exists, at $tagged."
+        elif ! grep -q '(HTTP 404)' "$err"; then
+          echo "::error::Could not look up the tag $TAG: $(cat "$err")"
+          exit 1
+        fi
+        if [ "$state" = published ]; then
+          message="$TAG is already published."
+        fi
+        if [ -n "$message" ]; then
+          message="$message Bump the version in CMakeLists.txt before merging to master."
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "::warning::$message This manual run still builds, but publishes nothing."
+            state=published
+          else
+            echo "::error::$message"
+            exit 1
+          fi
+        fi
         if [ "$REQUIRE_TIP" = true ]; then
           tip=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq .object.sha)
           if [ "$tip" != "$GITHUB_SHA" ]; then

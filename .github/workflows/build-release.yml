@@ -559,7 +559,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # Right before the writes, to keep the window in which a draft could be
+      # Each write follows its own guard, to keep the window in which a draft could be
       # published by hand as short as possible.
       - name: Refuse a published version or an older commit
         uses: ./.github/actions/release-guard
@@ -575,6 +575,13 @@ jobs:
           BUGSPLAT_KEY: ${{ secrets.BUGSPLAT_KEY }}
           BUGSPLAT_SYMBOL_URL: ${{ secrets.BUGSPLAT_SYMBOL_URL }}
         run: ./symupload -k "$BUGSPLAT_KEY" pktvisor.sym "${BUGSPLAT_SYMBOL_URL}amd64${VERSION}" 2>/dev/null
+
+      - name: Refuse a published version or an older commit, before tagging
+        uses: ./.github/actions/release-guard
+        with:
+          version: ${{ needs.version.outputs.version }}
+          require-tip: "true"
+          token: ${{ github.token }}
 
       - name: Tag the images
         run: |
@@ -601,7 +608,7 @@ jobs:
           done
 
       # Checked again: tagging took a while, and the draft or master may have moved.
-      - name: Refuse a published version or an older commit, again
+      - name: Refuse a published version or an older commit, before the draft
         id: guard
         uses: ./.github/actions/release-guard
         with:
