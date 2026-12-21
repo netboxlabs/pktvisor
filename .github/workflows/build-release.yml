@@ -51,7 +51,7 @@ jobs:
         os: [ ubuntu-latest ]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Create Build Environment
         run: cmake -E make_directory ${{github.workspace}}/build
@@ -87,7 +87,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Drop the develop suffix
         run: |
@@ -231,7 +231,7 @@ jobs:
           zip pktvisor-win64.zip pktvisor-cli.exe pktvisor-reader.exe pktvisord.exe
 
       - name: Keep the win64 zip for the publish job
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: zip-win64
           path: pktvisor-win64.zip
@@ -242,7 +242,7 @@ jobs:
     needs: [ version ]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Drop the develop suffix
         run: |
@@ -253,7 +253,7 @@ jobs:
         run: cmake -E make_directory ${{github.workspace}}/build
 
       - name: Setup Conan Cache
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{github.workspace}}/build/p/
           key: conan-${{ runner.os }}-amd64-${{ hashFiles('conanfile.py', '*/conanfile.py') }}
@@ -289,7 +289,7 @@ jobs:
           zip pktvisor-amd64.zip pktvisor-cli pktvisor-reader pktvisord
 
       - name: Keep the amd64 zip for the publish job
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: zip-amd64
           path: pktvisor-amd64.zip
@@ -352,7 +352,7 @@ jobs:
 
       - name: Upload digest
         if: env.PUBLISH == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: digests-release-amd64
           path: /tmp/digests/*
@@ -363,7 +363,7 @@ jobs:
     needs: [ version ]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Drop the develop suffix
         run: |
@@ -409,7 +409,7 @@ jobs:
           zip pktvisor-arm64.zip pktvisor-cli pktvisor-reader pktvisord
 
       - name: Keep the arm64 zip for the publish job
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: zip-arm64
           path: pktvisor-arm64.zip
@@ -472,7 +472,7 @@ jobs:
 
       - name: Upload digest
         if: env.PUBLISH == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: digests-release-arm64
           path: /tmp/digests/*
@@ -500,27 +500,27 @@ jobs:
       TAG: v${{ needs.version.outputs.version }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Download the zips
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
           pattern: zip-*
           merge-multiple: true
 
       - name: Download the image digests
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: /tmp/digests/release
           pattern: digests-release-*
           merge-multiple: true
 
       - name: Download the Alpine image digests
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: /tmp/digests/alpine
           pattern: digests-alpine-*
