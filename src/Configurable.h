@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <exception>
 #include <fmt/core.h>
@@ -28,6 +29,13 @@
 namespace visor {
 
 using json = nlohmann::json;
+
+// Whether value is one or more ASCII digits. std::regex_match on [0-9]+ would do, but libstdc++ recurses on every
+// character, so a value of a few hundred digits overflows a 128 KiB musl thread stack.
+inline bool is_digits(const std::string &value)
+{
+    return !value.empty() && std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
 
 class ConfigException : public std::runtime_error
 {
@@ -178,7 +186,7 @@ public:
             auto value = it->second.as<std::string>();
 
             // the yaml library doesn't discriminate between scalar types, so we have to do that ourselves
-            if (std::regex_match(value, std::regex("[0-9]+"))) {
+            if (is_digits(value)) {
                 _config[key] = it->second.as<uint64_t>();
             } else if (std::regex_match(value, std::regex("true|false", std::regex_constants::icase))) {
                 _config[key] = it->second.as<bool>();

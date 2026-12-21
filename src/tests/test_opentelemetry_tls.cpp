@@ -195,8 +195,8 @@ public:
 };
 
 // A collector that answers one push over TLS, then keeps the connection open and sends nothing more until released:
-// no close_notify, and no close. The exporter closes its connection after each push: it sends its close_notify, then
-// waits for the collector's.
+// no close_notify, and no close. The exporter closes its connection after each push: it sends its close_notify, and
+// does not wait for the collector's.
 class LingeringCollector
 {
     std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> _ctx{SSL_CTX_new(TLS_server_method()), SSL_CTX_free};
@@ -249,7 +249,7 @@ public:
             if (SSL_accept(ssl) == 1 && read_request(ssl)) {
                 const std::string answer = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
                 SSL_write(ssl, answer.data(), static_cast<int>(answer.size()));
-                // the exporter's close_notify: it is now waiting for the collector's
+                // the exporter's close_notify
                 char byte;
                 auto read = SSL_read(ssl, &byte, 1);
                 _closing.set_value(read == 0 && SSL_get_error(ssl, read) == SSL_ERROR_ZERO_RETURN);
@@ -287,7 +287,7 @@ public:
         return closing.wait_for(CONNECT_WAIT + std::chrono::seconds(5)) == std::future_status::ready && closing.get();
     }
 
-    // closes the connection, which ends a TLS close still waiting on it
+    // closes the connection, which would end a TLS close still waiting for the collector's close_notify
     void release()
     {
         if (!_released) {
@@ -647,9 +647,9 @@ TEST_CASE("An OpenTelemetry exporter destroyed during a TLS handshake the collec
     destroyer.join();
 }
 
-// Closing a TLS connection waits for the collector's close_notify, up to the read timeout, and stopping the client
-// cannot end that wait.
-TEST_CASE("An OpenTelemetry exporter destroyed while it closes a TLS connection the collector keeps open returns within 13 seconds", "[opentelemetry][tls][threads]")
+// Closing a TLS connection does not wait for the collector's close_notify, so the destructor does not wait out the
+// 10-second read timeout for a collector that never sends one.
+TEST_CASE("An OpenTelemetry exporter destroyed after it closes a TLS connection the collector keeps open returns within 8 seconds", "[opentelemetry][tls][threads]")
 {
     TestPki pki;
     LingeringCollector collector(pki.issue("collector", "IP:127.0.0.1"));
@@ -661,7 +661,7 @@ TEST_CASE("An OpenTelemetry exporter destroyed while it closes a TLS connection 
         otel.reset();
         *destroyed = true;
     });
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(13);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
     while (!*destroyed && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }

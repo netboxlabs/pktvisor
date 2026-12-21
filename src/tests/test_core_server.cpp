@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <chrono>
 #include <fmt/format.h>
+#include <thread>
 #include <tuple>
 #ifdef __linux__
 #include <arpa/inet.h>
@@ -66,6 +68,25 @@ visor:
 void load_policy(CoreRegistry &registry, const std::string &name)
 {
     registry.policy_manager()->load_from_str(policy(name));
+}
+
+// a loopback port the system just handed out, free unless another process takes it before the server binds it
+int free_loopback_port()
+{
+    auto sock = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(sock != INVALID_SOCKET);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE(::bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+    socklen_t len = sizeof(addr);
+    REQUIRE(::getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &len) == 0);
+#ifdef _WIN32
+    closesocket(sock);
+#else
+    ::close(sock);
+#endif
+    return ntohs(addr.sin_port);
 }
 
 }
@@ -927,3 +948,75 @@ TEST_CASE("A policy POST on an af_packet tap answers its bpf filter as on a libp
     }
 }
 #endif
+
+// A request no route takes answers 404 with no body. The routes that take a name or a period answer the same for a
+// segment that is not a module name, a metrics kind or a period, and route a name of any length.
+TEST_CASE("The admin API routes names and periods as path params, at any length", "[api][taps][policies]")
+{
+    CoreRegistry registry;
+    visor::load_builtin_plugins(registry);
+    HttpConfig http;
+    http.read_only = false;
+    CoreServer server(&registry, nullptr, http, OtelConfig{}, PrometheusConfig{});
+    REQUIRE_NOTHROW(load_tap(registry));
+    REQUIRE_NOTHROW(load_policy(registry, "edge"));
+    const std::string long_name(4000, 'l');
+    YAML::Node taps;
+    taps[long_name]["input_type"] = "mock";
+    REQUIRE_NOTHROW(registry.tap_manager()->load(taps, true));
+
+    auto port = free_loopback_port();
+    std::thread listener([&server, port] {
+        try {
+            server.start("127.0.0.1", port);
+        } catch (const std::exception &) {
+            // another process took the port: the requests below fail
+        }
+    });
+    // stops the server and joins its thread however the test ends
+    struct Stop {
+        CoreServer &server;
+        std::thread &listener;
+        ~Stop()
+        {
+            server.stop();
+            listener.join();
+        }
+    } stop{server, listener};
+    httplib::Client client("127.0.0.1", port);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!client.Get("/api/v1/metrics/app") && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    auto unrouted = [&client](const std::string &path) {
+        auto res = client.Get(path);
+        REQUIRE(res);
+        return res->status == 404 && res->body.empty();
+    };
+
+    for (const std::string path : {"/api/v1/taps/anycast", "/api/v1/taps/missing", "/api/v1/policies/edge", "/api/v1/policies/missing",
+             "/api/v1/policies/edge/metrics/window/2", "/api/v1/policies/edge/metrics/bucket/0", "/api/v1/policies/edge/metrics/prometheus",
+             "/api/v1/policies/__all/metrics/prometheus", "/api/v1/metrics/bucket/0", "/api/v1/metrics/window/2"}) {
+        CAPTURE(path);
+        CHECK_FALSE(unrouted(path));
+    }
+    for (const std::string path : {"/api/v1/taps/", "/api/v1/taps/anycast/", "/api/v1/taps/1anycast", "/api/v1/taps/any.cast",
+             "/api/v1/policies/", "/api/v1/policies/edge/", "/api/v1/policies/edge/metrics/other/2", "/api/v1/policies/edge/metrics/window/x",
+             "/api/v1/policies/edge/metrics/window/", "/api/v1/policies/edge/metrics/window/2/", "/api/v1/policies/edge/metrics/prometheus/",
+             "/api/v1/metrics/bucket/x", "/api/v1/metrics/window/", "/api/v1/metrics/bucket/0/"}) {
+        CAPTURE(path);
+        CHECK(unrouted(path));
+    }
+
+    auto tap = client.Get("/api/v1/taps/" + long_name);
+    REQUIRE(tap);
+    CHECK(tap->status == 200);
+    auto removed = client.Delete("/api/v1/taps/" + long_name);
+    REQUIRE(removed);
+    CHECK(removed->status == 200);
+    const std::string longer(8000, 'x');
+    auto missing = client.Delete("/api/v1/policies/" + longer);
+    REQUIRE(missing);
+    CHECK(missing->status == 404);
+    CHECK_FALSE(missing->body.empty());
+}

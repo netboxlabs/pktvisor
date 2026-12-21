@@ -214,7 +214,7 @@ bool Tap::tags_match_selector_yaml(const YAML::Node &tag_yaml, bool all)
 
         // the yaml library doesn't discriminate between scalar types, so we have to do that ourselves
         auto value = it_module->second.as<std::string>();
-        if (std::regex_match(value, std::regex("[0-9]+"))) {
+        if (is_digits(value)) {
             uint64_t tag_value;
             try {
                 tag_value = _tags->config_get<uint64_t>(key);
