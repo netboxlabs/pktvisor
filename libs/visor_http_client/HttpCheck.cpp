@@ -3,9 +3,22 @@
 #include <cctype>
 #include <curl/curl.h> // curl_getdate, CURL_HTTP_VERSION_* (cpp only — the header stays curl-free)
 #include <nlohmann/json.hpp> // JSON pointer parsing (cpp only — the header stays nlohmann-free)
+#include <re2/re2.h>
 #include <stdexcept>
 
 namespace visor::http {
+
+// Compiles a check's pattern, or returns null for one RE2 refuses. RE2 matches without recursion, so a long body cannot
+// overflow a thread's stack as std::regex can, and Latin-1 matches the body byte by byte, whatever its encoding.
+static std::shared_ptr<const re2::RE2> compile_regex(const std::string &pattern)
+{
+    re2::RE2::Options options;
+    options.set_encoding(re2::RE2::Options::EncodingLatin1);
+    // RE2 would log the pattern, which can embed secrets
+    options.set_log_errors(false);
+    auto regex = std::make_shared<const re2::RE2>(pattern, options);
+    return regex->ok() ? regex : nullptr;
+}
 
 static void set_range(std::vector<bool> &codes, unsigned lo, unsigned hi, const std::string &entry)
 {
@@ -71,11 +84,10 @@ BodyCheck BodyCheck::compile(const std::string &substr, const std::string &regex
     BodyCheck b;
     b.substring = substr;
     if (!regex_pattern.empty()) {
-        try {
-            b.regex.emplace(regex_pattern, std::regex::ECMAScript);
-        } catch (const std::regex_error &) {
+        b.regex = compile_regex(regex_pattern);
+        if (!b.regex) {
             // never quote the pattern — it can embed secrets
-            throw std::invalid_argument("expected_body_regex is not a valid ECMAScript regular expression");
+            throw std::invalid_argument("expected_body_regex is not a valid RE2 regular expression");
         }
     }
     return b;
@@ -86,7 +98,7 @@ bool BodyCheck::matches(const std::string &body) const
     if (!substring.empty() && body.find(substring) == std::string::npos) {
         return false;
     }
-    if (regex.has_value() && !std::regex_search(body, *regex)) {
+    if (regex && !re2::RE2::PartialMatch(body, *regex)) {
         return false;
     }
     return true;
@@ -153,11 +165,10 @@ BodyNegativeCheck BodyNegativeCheck::compile(const std::string &not_substr, cons
     BodyNegativeCheck c;
     c.not_substring = not_substr;
     if (!not_regex_pattern.empty()) {
-        try {
-            c.not_regex.emplace(not_regex_pattern, std::regex::ECMAScript);
-        } catch (const std::regex_error &) {
+        c.not_regex = compile_regex(not_regex_pattern);
+        if (!c.not_regex) {
             // never quote the pattern — it can embed secrets
-            throw std::invalid_argument("body_not_matches_regex is not a valid ECMAScript regular expression");
+            throw std::invalid_argument("body_not_matches_regex is not a valid RE2 regular expression");
         }
     }
     return c;
@@ -168,7 +179,7 @@ bool BodyNegativeCheck::matches(const std::string &body) const
     if (!not_substring.empty() && body.find(not_substring) != std::string::npos) {
         return false;
     }
-    if (not_regex.has_value() && std::regex_search(body, *not_regex)) {
+    if (not_regex && re2::RE2::PartialMatch(body, *not_regex)) {
         return false;
     }
     return true;
@@ -193,12 +204,12 @@ HeaderMatchers HeaderMatchers::compile(const std::vector<std::pair<std::string, 
     HeaderMatchers m;
     auto build = [](const std::vector<std::pair<std::string, std::string>> &src, std::vector<HeaderMatcher> &dst) {
         for (const auto &[name, pat] : src) {
-            try {
-                dst.push_back(HeaderMatcher{name, std::regex(pat, std::regex::ECMAScript)});
-            } catch (const std::regex_error &) {
+            auto regex = compile_regex(pat);
+            if (!regex) {
                 // never quote the pattern — it can embed secrets; name the header instead
-                throw std::invalid_argument("header value_regex is not a valid ECMAScript regular expression (header '" + name + "')");
+                throw std::invalid_argument("header value_regex is not a valid RE2 regular expression (header '" + name + "')");
             }
+            dst.push_back(HeaderMatcher{name, std::move(regex)});
         }
     };
     build(fail_if_matches, m._fail_if_matches);
@@ -221,7 +232,7 @@ bool HeaderMatchers::matches(const std::vector<std::pair<std::string, std::strin
 {
     for (const auto &hm : _fail_if_matches) {
         for (const auto &[hn, hv] : headers) {
-            if (iequals_ascii(hn, hm.name) && std::regex_search(hv, hm.value_regex)) {
+            if (iequals_ascii(hn, hm.name) && re2::RE2::PartialMatch(hv, *hm.value_regex)) {
                 return false; // a forbidden header matched
             }
         }
@@ -229,7 +240,7 @@ bool HeaderMatchers::matches(const std::vector<std::pair<std::string, std::strin
     for (const auto &hm : _fail_if_not_matches) {
         bool any = false;
         for (const auto &[hn, hv] : headers) {
-            if (iequals_ascii(hn, hm.name) && std::regex_search(hv, hm.value_regex)) {
+            if (iequals_ascii(hn, hm.name) && re2::RE2::PartialMatch(hv, *hm.value_regex)) {
                 any = true;
                 break;
             }

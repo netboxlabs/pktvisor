@@ -1,10 +1,13 @@
 #pragma once
 #include <cstdint>
-#include <optional>
-#include <regex>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace re2 {
+class RE2;
+}
 
 namespace visor::http {
 
@@ -27,8 +30,8 @@ private:
 // on a bad regex (message must NOT quote the pattern — patterns can embed secrets).
 struct BodyCheck {
     std::string substring;                 // empty => not checked
-    std::optional<std::regex> regex;       // nullopt => not checked
-    bool configured() const { return !substring.empty() || regex.has_value(); }
+    std::shared_ptr<const re2::RE2> regex; // null => not checked
+    bool configured() const { return !substring.empty() || regex; }
     static BodyCheck compile(const std::string &substr, const std::string &regex_pattern); // "" => absent
     bool matches(const std::string &body) const; // AND of the configured checks
 };
@@ -58,16 +61,16 @@ private:
 // Inverse body assertions: body must NOT contain `substring` and must NOT match `regex`.
 struct BodyNegativeCheck {
     std::string not_substring;                 // empty => not checked
-    std::optional<std::regex> not_regex;       // nullopt => not checked
-    bool configured() const { return !not_substring.empty() || not_regex.has_value(); }
+    std::shared_ptr<const re2::RE2> not_regex; // null => not checked
+    bool configured() const { return !not_substring.empty() || not_regex; }
     static BodyNegativeCheck compile(const std::string &not_substr, const std::string &not_regex_pattern);
     bool matches(const std::string &body) const; // true = PASS (neither negative hit)
 };
 
 // Response-header assertions (fail_if_header_matches / fail_if_header_not_matches).
 struct HeaderMatcher {
-    std::string name;         // case-insensitive header name
-    std::regex value_regex;   // compiled ECMAScript
+    std::string name;                            // case-insensitive header name
+    std::shared_ptr<const re2::RE2> value_regex; // compiled RE2
 };
 class HeaderMatchers
 {

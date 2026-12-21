@@ -54,7 +54,7 @@ bool HttpProbe::start(std::shared_ptr<uvw::loop> io_loop)
         const std::string name = _name;
         auto http_result = _http_result;
         auto fail = _fail;
-        auto opts = _opts; // copyable (regex copies are fine at probe frequency); no `this` in completion lambda
+        auto opts = _opts; // copyable (copies share the compiled patterns); no `this` in completion lambda
         auto cert_cache = _cert_cache;
         _client->request(req, [http_result, fail, name, opts, cert_cache](const visor::http::HttpResult &r) {
             timespec stamp;
