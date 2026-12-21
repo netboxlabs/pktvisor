@@ -11,7 +11,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 #######################################################
 
 # this is the source of truth for semver version
-project(visor VERSION 4.5.0)
+project(visor VERSION 5.0.0)
 
 # for main line release, this is empty
 # for development release, this is "-develop"

@@ -3,6 +3,18 @@ name: Cross Compilation
 
 on:
   workflow_dispatch:
+  # build-release.yml calls this to build the release's Alpine images. It pushes
+  # them by digest only, and tags them in its publish job.
+  workflow_call:
+    inputs:
+      release:
+        description: "Build release binaries: drop the -develop suffix and do not tag any image"
+        type: boolean
+        default: false
+      publish:
+        description: "With release: push the Alpine images by digest for the caller to tag"
+        type: boolean
+        default: false
   pull_request:
     branches:
       - develop
@@ -85,6 +97,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: src
+
+      - name: Drop the develop suffix from a release build
+        if: inputs.release
+        working-directory: ${{github.workspace}}/src
+        run: |
+          sed -i 's/set(VISOR_PRERELEASE "-develop")/set(VISOR_PRERELEASE "")/' CMakeLists.txt
+          grep -q 'set(VISOR_PRERELEASE "")' CMakeLists.txt
 
       - name: Create Conan configuration
         working-directory: ${{github.workspace}}/src
@@ -175,6 +194,7 @@ jobs:
 
   pkvisor-cli:
     name: pktvisor-cli
+    if: ${{ !inputs.release }}
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -234,7 +254,11 @@ jobs:
     name: alpine-${{matrix.arch}}
     needs: pkvisor
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    if: inputs.release || (github.event_name == 'push' && github.ref == 'refs/heads/develop')
+    # A develop push pushes its digests for merge-alpine. A release call pushes
+    # them only with publish, for build-release.yml to tag.
+    env:
+      PUSH: ${{ !inputs.release || inputs.publish }}
     strategy:
       fail-fast: false
       matrix:
@@ -242,11 +266,19 @@ jobs:
           - arch: x86_64
             docker_platform: linux/amd64
             goarch: amd64
+            file_arch: x86-64
           - arch: aarch64
             docker_platform: linux/arm64
             goarch: arm64
+            file_arch: ARM aarch64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Drop the develop suffix from a release build
+        if: inputs.release
+        run: |
+          sed -i 's/set(VISOR_PRERELEASE "-develop")/set(VISOR_PRERELEASE "")/' CMakeLists.txt
+          grep -q 'set(VISOR_PRERELEASE "")' CMakeLists.txt
 
       - name: Download pktvisord
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -277,10 +309,20 @@ jobs:
           goos: "linux"
           goarch: "${{matrix.goarch}}"
 
+      - name: Check the binaries are for ${{matrix.arch}}
+        env:
+          FILE_ARCH: ${{matrix.file_arch}}
+        run: |
+          for f in pktvisord pktvisor-reader pktvisor-cli; do
+            file -b "$f"
+            file -b "$f" | grep -q "$FILE_ARCH" || { echo "::error::$f is not a $FILE_ARCH binary"; exit 1; }
+          done
+
       - name: Stage IANA CSV
         run: cp pktvisor-src/tests/fixtures/pktvisor-port-service-names.csv ./custom-iana.csv
 
       - name: Login to Docker Hub
+        if: env.PUSH == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -301,26 +343,28 @@ jobs:
           context: .
           file: ./docker/Dockerfile.alpine
           platforms: ${{matrix.docker_platform}}
-          outputs: type=image,"name=netboxlabs/pktvisor",push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,"name=netboxlabs/pktvisor",push-by-digest=true,name-canonical=true,push=${{ env.PUSH }}
 
       - name: Export digest
+        if: env.PUSH == 'true'
         run: |
           mkdir -p /tmp/digests
           digest="${{ steps.docker_build.outputs.digest }}"
           touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload digest
+        if: env.PUSH == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: digests-alpine-${{matrix.arch}}
           path: /tmp/digests/*
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   merge-alpine:
     needs: package-alpine
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    if: ${{ !inputs.release && github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
     steps:
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8

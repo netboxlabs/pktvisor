@@ -1,0 +1,34 @@
+name: Announce release
+
+# Posts a link to Slack when a release is published (build-release.yml only
+# creates drafts). Pre-releases, such as the toolchains release, are skipped.
+
+on:
+  release:
+    types: [ published ]
+
+permissions: {}
+
+jobs:
+  slack:
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post the release to Slack
+        env:
+          SLACK_APP_TOKEN: ${{ secrets.SLACK_APP_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+        run: |
+          if ! response=$(curl -sS --fail-with-body -X POST https://slack.com/api/chat.postMessage \
+            -H "Authorization: Bearer $SLACK_APP_TOKEN" \
+            --data-urlencode "channel=C041B9204CF" \
+            --data-urlencode "text=:mega: pktvisor $RELEASE_TAG is released: $RELEASE_URL"); then
+            echo "::error::The Slack request failed: $response"
+            exit 1
+          fi
+          # Slack answers 200 with "ok": false on errors such as a bad token.
+          if ! echo "$response" | jq -e '.ok' > /dev/null; then
+            echo "::error::Slack refused the post: $(echo "$response" | jq -r '.error')"
+            exit 1
+          fi
