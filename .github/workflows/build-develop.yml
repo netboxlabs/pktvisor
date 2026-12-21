@@ -22,7 +22,7 @@ jobs:
   unit-tests-mac:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Create Build Environment
         run: cmake -E make_directory ${{github.workspace}}/build
@@ -73,7 +73,7 @@ jobs:
       version_number: ${{ env.VERSION }}
       commit_hash: ${{ env.COMMIT }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Create Build Environment
         run: cmake -E make_directory ${{github.workspace}}/build
@@ -115,7 +115,7 @@ jobs:
     outputs:
       version_number: ${{ env.VERSION }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Create Build Environment
         run: cmake -E make_directory ${{github.workspace}}\build
@@ -184,7 +184,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:    
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Attach to workspace
         uses: actions/download-artifact@v8
@@ -232,7 +232,7 @@ jobs:
     outputs:
       version_number: ${{ env.VERSION }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Create Build Environment
         run: cmake -E make_directory ${{github.workspace}}/build
@@ -327,7 +327,7 @@ jobs:
     needs: [ merge-packages ]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       
       - name: Create Build Environment
         run: cmake -E make_directory ${{github.workspace}}/build
@@ -419,7 +419,7 @@ jobs:
           sudo chown -R $USER:$USER $GITHUB_WORKSPACE
 
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Create Build Environment
         run: cmake -E make_directory ${{github.workspace}}/build
