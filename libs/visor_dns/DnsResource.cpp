@@ -1,4 +1,4 @@
-#define LOG_MODULE PacketLogModuleDnsLayer
+#define LOG_MODULE pcpp::PacketLogModuleDnsLayer
 
 #include "DnsResource.h"
 #include "EndianPortable.h"
@@ -19,7 +19,8 @@ namespace visor::lib::dns {
 IDnsResource::IDnsResource(DnsLayer *dnsLayer, size_t offsetInLayer)
     : m_DnsLayer(dnsLayer)
     , m_OffsetInLayer(offsetInLayer)
-    , m_NextResource(NULL)
+    , m_NextResource(nullptr)
+    , m_ExternalRawData(nullptr)
 {
     char decodedName[256];
     m_NameLength = decodeName((const char *)getRawData(), decodedName);
@@ -32,9 +33,9 @@ IDnsResource::IDnsResource(DnsLayer *dnsLayer, size_t offsetInLayer)
 }
 
 IDnsResource::IDnsResource(uint8_t *emptyRawData)
-    : m_DnsLayer(NULL)
+    : m_DnsLayer(nullptr)
     , m_OffsetInLayer(0)
-    , m_NextResource(NULL)
+    , m_NextResource(nullptr)
     , m_DecodedName("")
     , m_DecodedNameLower("")
     , m_NameLength(0)
@@ -44,7 +45,7 @@ IDnsResource::IDnsResource(uint8_t *emptyRawData)
 
 uint8_t *IDnsResource::getRawData() const
 {
-    if (m_DnsLayer == NULL)
+    if (m_DnsLayer == nullptr)
         return m_ExternalRawData;
 
     return m_DnsLayer->m_Data + m_OffsetInLayer;
@@ -215,7 +216,7 @@ bool IDnsResource::setName(const std::string &newName)
     char encodedName[256];
     size_t encodedNameLen = 0;
     encodeName(newName, encodedName, encodedNameLen);
-    if (m_DnsLayer != NULL) {
+    if (m_DnsLayer != nullptr) {
         if (encodedNameLen > m_NameLength) {
             if (!m_DnsLayer->extendLayer(m_OffsetInLayer, encodedNameLen - m_NameLength, this)) {
                 PCPP_LOG_ERROR("Couldn't set name for DNS query, unable to extend layer");
@@ -250,7 +251,7 @@ void IDnsResource::setDnsLayer(DnsLayer *dnsLayer, size_t offsetInLayer)
     memcpy(dnsLayer->m_Data + offsetInLayer, m_ExternalRawData, getSize());
     m_DnsLayer = dnsLayer;
     m_OffsetInLayer = offsetInLayer;
-    m_ExternalRawData = NULL;
+    m_ExternalRawData = nullptr;
 }
 
 std::basic_string_view<uint8_t> IDnsResource::getRawName() const
@@ -307,8 +308,15 @@ void DnsResource::setTTL(uint32_t newTTL)
 
 size_t DnsResource::getDataLength() const
 {
-    uint16_t dataLength{0};
-    memcpy(&dataLength, (getRawData() + m_NameLength + 2 * sizeof(uint16_t) + sizeof(uint32_t)), sizeof(dataLength));
+    size_t sizeToRead = m_NameLength + 2 * sizeof(uint16_t) + sizeof(uint32_t);
+
+    // Heap buffer overflow may occur here, check boundary of m_DnsLayer->m_Data first
+    // Due to dataLength which is uint16_t, here m_DnsLayer->m_Data must have at least 2 bytes to read
+    if (m_DnsLayer && m_OffsetInLayer + sizeToRead >= m_DnsLayer->m_DataLen - 1) {
+        return 0;
+    }
+
+    uint16_t dataLength = *(uint16_t *)(getRawData() + sizeToRead);
     return be16toh(dataLength);
 }
 
@@ -354,8 +362,8 @@ bool DnsResource::setData(IDnsResourceData *data)
     size_t dataLength = 0;
     uint8_t dataAsByteArr[256];
 
-    if (data == NULL) {
-        PCPP_LOG_ERROR("Given data is NULL");
+    if (data == nullptr) {
+        PCPP_LOG_ERROR("Given data is nullptr");
         return false;
     }
 
@@ -409,7 +417,7 @@ bool DnsResource::setData(IDnsResourceData *data)
     size_t dataLengthOffset = m_NameLength + (2 * sizeof(uint16_t)) + sizeof(uint32_t);
     size_t dataOffset = dataLengthOffset + sizeof(uint16_t);
 
-    if (m_DnsLayer != NULL) {
+    if (m_DnsLayer != nullptr) {
         size_t curLength = getDataLength();
         if (dataLength > curLength) {
             if (!m_DnsLayer->extendLayer(m_OffsetInLayer + dataOffset, dataLength - curLength, this)) {

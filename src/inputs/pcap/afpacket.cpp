@@ -5,11 +5,13 @@
 #ifdef __linux__
 #include "afpacket.h"
 
+#include "Configurable.h"
 #include "utils.h"
 #include <pcapplusplus/Packet.h>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstring>
+#include <fmt/format.h>
 #include <net/ethernet.h>
 #include <net/if.h>
 #include <poll.h>
@@ -19,6 +21,9 @@
 #include <unistd.h>
 
 namespace visor::input::pcap {
+
+// how long the capture waits for a packet before it checks whether it was stopped
+static constexpr int POLL_TIMEOUT_MS = 100;
 
 AFPacket::AFPacket(PcapInputStream *stream, pcpp::OnPacketArrivesCallback cb, std::string filter,
     std::string interface_name,
@@ -31,7 +36,6 @@ AFPacket::AFPacket(PcapInputStream *stream, pcpp::OnPacketArrivesCallback cb, st
     , frame_size(frame_size)
     , num_blocks(num_blocks)
     , interface(-1)
-    , interface_type(-1)
     , interface_name(std::move(interface_name))
     , bpf()
     , filter(std::move(filter))
@@ -90,7 +94,6 @@ void AFPacket::set_interface()
 {
     if (interface_name == "any") {
         interface = 0;
-        interface_type = 0;
         return;
     }
 
@@ -108,14 +111,6 @@ void AFPacket::set_interface()
         throw PcapException("Failed to get interface index from name '" + interface_name + "': " + std::string(strerror(errno)));
     }
     interface = ifr.ifr_ifindex;
-
-    memset(&ifr, 0, sizeof(ifr));
-    strncpy(ifr.ifr_name, interface_name.c_str(), sizeof(ifr.ifr_name));
-
-    if (ioctl(fd, SIOCGIFHWADDR, &ifr) == -1) {
-        throw PcapException("Failed to get interface type from name '" + interface_name + "': " + std::string(strerror(errno)));
-    }
-    interface_type = ifr.ifr_hwaddr.sa_family;
 }
 
 void AFPacket::set_socket_opts()
@@ -142,7 +137,7 @@ void AFPacket::set_socket_opts()
 
     if (!filter.empty()) {
         memset(&bpf, 0, sizeof(bpf));
-        filter_try_compile(filter, &bpf, interface_type);
+        filter_try_compile(filter, &bpf);
 
         if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &bpf, sizeof(bpf)) == -1) {
             throw PcapException("Failed to attach supplied BPF filter to AF_PACKET socket: " + std::string(strerror(errno)));
@@ -250,7 +245,9 @@ void AFPacket::start_capture()
             auto pbd = reinterpret_cast<struct block_desc *>(rd[current_block_num].iov_base);
 
             if ((pbd->h1.block_status & TP_STATUS_USER) == 0) {
-                poll(&pfd, 1, -1);
+                // not forever: a capture that sees no packet must still see stop_capture(), which its destructor
+                // waits for
+                poll(&pfd, 1, POLL_TIMEOUT_MS);
                 continue;
             }
 
@@ -261,7 +258,11 @@ void AFPacket::start_capture()
     });
 }
 
-void filter_try_compile(const std::string &filter, struct sock_fprog *bpf, int link_type)
+// The capture reads every frame as Ethernet (walk_block), so the filter is compiled for Ethernet too, whatever the
+// interface: a loopback interface's frames carry an Ethernet header, as libpcap reads them, while its interface
+// type, ARPHRD_LOOPBACK, is no link type pcap knows. A filter that does not compile for Ethernet is the config's,
+// which the admin API answers 422, as for a libpcap capture.
+void filter_try_compile(const std::string &filter, struct sock_fprog *bpf)
 {
     int i, ret;
     const struct bpf_insn *ins;
@@ -269,12 +270,7 @@ void filter_try_compile(const std::string &filter, struct sock_fprog *bpf, int l
     struct bpf_program prog {
     };
 
-    // Assume ether if we are listening on 'any'
-    if (link_type == 0) {
-        link_type = 1;
-    }
-
-    pcap_t *handle = pcap_open_dead(link_type, 65535);
+    pcap_t *handle = pcap_open_dead(DLT_EN10MB, 65535);
     if (handle == nullptr) {
         throw PcapException("Failed to open pcap handle");
     }
@@ -282,7 +278,7 @@ void filter_try_compile(const std::string &filter, struct sock_fprog *bpf, int l
     ret = pcap_compile(handle, &prog, filter.c_str(), 1, 0xffffffff);
     if (ret < 0) {
         pcap_close(handle);
-        throw PcapException("Failed to parse bpf filter: " + filter);
+        throw ConfigException(fmt::format("bpf \"{}\" is not a valid filter", filter));
     }
 
     bpf->len = prog.bf_len;

@@ -1,0 +1,34 @@
+name: Dependency Review
+
+# Fails a pull request that adds a dependency with a known vulnerability of
+# high or critical severity in runtime scope. Same action, pin and settings as
+# the organisation's standard dependency review, which lives in a private
+# repository that a public repository cannot call.
+#
+# It reads GitHub's dependency graph: the Go modules and the GitHub Actions in
+# this repository. It does not see the C/C++ packages that Conan installs.
+#
+# No path filter, so the check reports on every pull request.
+
+on:
+  pull_request:
+    branches: [develop]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  dependency-review:
+    name: Dependency Review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Dependency Review
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          fail-on-scopes: runtime
+          license-check: false
+          comment-summary-in-pr: on-failure
+          retry-on-snapshot-warnings: true

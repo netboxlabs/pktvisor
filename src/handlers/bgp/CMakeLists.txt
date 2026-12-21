@@ -1,10 +1,6 @@
 message(STATUS "Handler Module: BGP")
 
-set_directory_properties(PROPERTIES CORRADE_USE_PEDANTIC_FLAGS ON)
-
-corrade_add_static_plugin(VisorHandlerBgp
-        ${CMAKE_CURRENT_BINARY_DIR}
-        BgpHandler.conf
+add_library(VisorHandlerBgp STATIC
         BgpHandlerModulePlugin.cpp
         BgpStreamHandler.cpp)
 add_library(Visor::Handler::Bgp ALIAS VisorHandlerBgp)
@@ -24,9 +20,11 @@ add_executable(unit-tests-handler-bgp
         tests/test_bgp_layer.cpp
         tests/test_json_schema.cpp)
 
+find_package(nlohmann_json_schema_validator REQUIRED)
+
 target_link_libraries(unit-tests-handler-bgp
         PRIVATE
-        ${CONAN_LIBS_JSON-SCHEMA-VALIDATOR}
+        nlohmann_json_schema_validator
         Visor::Handler::Bgp
         Visor::Lib::Test)
 

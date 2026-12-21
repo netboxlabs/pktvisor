@@ -1,10 +1,6 @@
 message(STATUS "Handler Module: DNS v2")
 
-set_directory_properties(PROPERTIES CORRADE_USE_PEDANTIC_FLAGS ON)
-
-corrade_add_static_plugin(VisorHandlerDnsV2
-        ${CMAKE_CURRENT_BINARY_DIR}
-        DnsHandler.conf
+add_library(VisorHandlerDnsV2 STATIC
         DnsHandlerModulePlugin.cpp
         DnsStreamHandler.cpp
         )
@@ -31,9 +27,11 @@ add_executable(unit-tests-handler-dns-v2
         tests/test_dns_layer.cpp
         tests/test_dnstap.cpp)
 
+find_package(nlohmann_json_schema_validator REQUIRED)
+
 target_link_libraries(unit-tests-handler-dns-v2
         PRIVATE
-        ${CONAN_LIBS_JSON-SCHEMA-VALIDATOR}
+        nlohmann_json_schema_validator
         Visor::Handler::Dns::V2
         Visor::Lib::Test)
 

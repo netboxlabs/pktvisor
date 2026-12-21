@@ -12,7 +12,7 @@
 
 namespace visor {
 
-std::vector<Tap *> TapManager::load_from_str(const std::string &str)
+std::vector<Tap *> TapManager::load_from_str(const std::string &str, json *info)
 {
     if (str.empty()) {
         throw TapException("empty data");
@@ -29,14 +29,14 @@ std::vector<Tap *> TapManager::load_from_str(const std::string &str)
         throw PolicyException("unsupported version");
     }
     if (node["visor"]["taps"] && node["visor"]["taps"].IsMap()) {
-        return load(node["visor"]["taps"], true, true);
+        return load(node["visor"]["taps"], true, true, info);
     } else {
         throw TapException("no taps found in schema");
     }
 }
 
 // needs to be thread safe and transactional: any errors mean resources get cleaned up with no side effects
-std::vector<Tap *> TapManager::load(const YAML::Node &tap_yaml, bool strict, bool single)
+std::vector<Tap *> TapManager::load(const YAML::Node &tap_yaml, bool strict, bool single, json *info)
 {
     assert(tap_yaml.IsMap());
     assert(spdlog::get("visor"));
@@ -76,16 +76,27 @@ std::vector<Tap *> TapManager::load(const YAML::Node &tap_yaml, bool strict, boo
             if (!it->second["config"].IsMap()) {
                 throw TapException("tap configuration is not a map");
             }
-            tap_module->config_set_yaml(it->second["config"]);
+            try {
+                tap_module->config_set_yaml(it->second["config"]);
+            } catch (const ConfigException &e) {
+                throw TapException(fmt::format("invalid tap config: {}", e.what()));
+            }
         }
 
         if (it->second["tags"]) {
             if (!it->second["tags"].IsMap()) {
                 throw TapException("tap tags is not a map");
             }
-            tap_module->tags_set_yaml(it->second["tags"]);
+            try {
+                tap_module->tags_set_yaml(it->second["tags"]);
+            } catch (const ConfigException &e) {
+                throw TapException(fmt::format("invalid tap tags: {}", e.what()));
+            }
         }
 
+        if (info) {
+            tap_module->info_json((*info)[tap_name]);
+        }
         // will throw if it already exists. nothing else to clean up
         result.push_back(tap_module.get());
         module_add(std::move(tap_module));
@@ -110,7 +121,8 @@ std::vector<std::string> TapManager::get_input_taps_name(const YAML::Node &input
         }
         auto tap_name = input_node["tap"].as<std::string>();
         if (!_registry->tap_manager()->module_exists(tap_name)) {
-            throw TapException(fmt::format("tap '{}' does not exist", tap_name));
+            // like a selector that matches no tap: the policy names taps that do not exist, which the API answers 422
+            throw std::invalid_argument(fmt::format("tap '{}' does not exist", tap_name));
         }
         taps_name.push_back(tap_name);
     } else if (input_node["tap_selector"]) {
@@ -177,17 +189,17 @@ bool Tap::tags_match_selector_yaml(const YAML::Node &tag_yaml, bool all)
 {
     bool any_match = false;
     for (YAML::const_iterator it = tag_yaml.begin(); it != tag_yaml.end(); ++it) {
-        // sequence
-        if (it->size() > 1) {
+        // sequence: read nothing from an item that is not one key and value
+        if (!it->IsMap() || it->size() != 1) {
             throw TapException("selector tag must contain only one key/value pair per sequence index");
         }
 
         const auto it_module = it->begin();
-        const auto &key = it_module->first.as<std::string>();
-
+        // before the key is read as a string, which a key that is not a scalar cannot be
         if (!it_module->first.IsScalar()) {
-            throw TapException(fmt::format("tag key '{}' have be scalar", key));
+            throw TapException("selector tag key must be a scalar");
         }
+        const auto &key = it_module->first.as<std::string>();
         if (!it_module->second.IsScalar()) {
             throw TapException(fmt::format("tag key '{}' must have scalar value", key));
         }
@@ -202,7 +214,7 @@ bool Tap::tags_match_selector_yaml(const YAML::Node &tag_yaml, bool all)
 
         // the yaml library doesn't discriminate between scalar types, so we have to do that ourselves
         auto value = it_module->second.as<std::string>();
-        if (std::regex_match(value, std::regex("[0-9]+"))) {
+        if (is_digits(value)) {
             uint64_t tag_value;
             try {
                 tag_value = _tags->config_get<uint64_t>(key);
@@ -228,7 +240,13 @@ bool Tap::tags_match_selector_yaml(const YAML::Node &tag_yaml, bool all)
                 return false;
             }
         } else {
-            if (_tags->config_get<std::string>(key) == value) {
+            std::string tag_value;
+            try {
+                tag_value = _tags->config_get<std::string>(key);
+            } catch (ConfigException &e) {
+                throw TapException(fmt::format("Tap [{}]: tag and selector value types are different for key '{}'", name(), key));
+            }
+            if (tag_value == value) {
                 any_match = true;
             } else if (all) {
                 return false;

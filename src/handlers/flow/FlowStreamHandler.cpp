@@ -3,10 +3,11 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "FlowStreamHandler.h"
+#include "PrometheusSerializer.h"
 #include "HandlerModulePlugin.h"
 #include "Tos.h"
-#include <Corrade/Utility/Debug.h>
 #include <fmt/format.h>
+#include <limits>
 #ifdef _WIN32
 #include <ws2tcpip.h>
 #else
@@ -14,6 +15,23 @@
 #endif
 
 namespace visor::handler::flow {
+
+// an address or CIDR list in the handler's config: an entry that is neither is the policy's, which the admin API
+// answers 422
+static void parse_config_host_specs(const std::vector<std::string> &specs, lib::utils::IPv4subnetList &ipv4, lib::utils::IPv6subnetList &ipv6)
+{
+    try {
+        lib::utils::parse_host_specs(specs, ipv4, ipv6);
+    } catch (const lib::utils::UtilsException &e) {
+        throw ConfigException(e.what());
+    }
+}
+
+// a flow's count scaled by its sampling rate, which stops at the largest count rather than wrap
+static uint64_t scale_count(uint64_t count, uint32_t rate)
+{
+    return count > std::numeric_limits<uint64_t>::max() / rate ? std::numeric_limits<uint64_t>::max() : count * rate;
+}
 
 static std::string ip_summarization(const pcpp::IPAddress &ip, SummaryData *summary)
 {
@@ -108,10 +126,11 @@ void FlowStreamHandler::start()
     }
 
     EnrichData enrich_data;
+    _device_sample_rates.clear();
     if (config_exists("device_map")) {
         auto devices = config_get<std::shared_ptr<Configurable>>("device_map");
         for (const auto &device : devices->get_all_keys()) {
-            if (!pcpp::IPv4Address(device).isValid() && !pcpp::IPv6Address(device).isValid()) {
+            if (!pcpp::IPv4Address::isValidIPv4Address(device) && !pcpp::IPv6Address::isValidIPv6Address(device)) {
                 throw StreamHandlerException(fmt::format("FlowHandler: 'device_map' config has an invalid device IP: {}", device));
             }
             DeviceEnrich enrich_device;
@@ -128,7 +147,13 @@ void FlowStreamHandler::start()
             }
             auto interfaces = device_map->config_get<std::shared_ptr<Configurable>>("interfaces");
             for (auto const &interface : interfaces->get_all_keys()) {
-                auto if_index = static_cast<uint32_t>(std::stol(interface));
+                uint32_t if_index{0};
+                try {
+                    if_index = static_cast<uint32_t>(std::stol(interface));
+                } catch (const std::logic_error &) {
+                    // stol's invalid_argument or out_of_range
+                    throw StreamHandlerException(fmt::format("FlowHandler: 'device_map' config with device IP {} has an invalid interface index: {}", device, interface));
+                }
                 auto interface_map = interfaces->config_get<std::shared_ptr<Configurable>>(interface);
                 if (!interface_map->config_exists("name")) {
                     throw StreamHandlerException(fmt::format("FlowHandler: 'device_map' config with device IP {} does not have 'name' key", device));
@@ -139,7 +164,41 @@ void FlowStreamHandler::start()
                     enrich_device.interfaces[if_index] = {interface_map->config_get<std::string>("name"), std::string()};
                 }
             }
-            enrich_data[device] = enrich_device;
+            std::optional<uint32_t> sample_rate;
+            if (device_map->config_exists("sample_rate")) {
+                uint64_t rate{0};
+                try {
+                    rate = device_map->config_get<uint64_t>("sample_rate");
+                } catch (const ConfigException &) {
+                    // not a whole number: refused below, as 0 is
+                }
+                if (rate < 1 || rate > UINT32_MAX) {
+                    throw StreamHandlerException(fmt::format("FlowHandler: 'device_map' config with device IP {} has an invalid 'sample_rate': it must be a whole number from 1 to 4294967295", device));
+                }
+                sample_rate = static_cast<uint32_t>(rate);
+            }
+            bool sample_rate_override{false};
+            if (device_map->config_exists("sample_rate_override")) {
+                try {
+                    sample_rate_override = device_map->config_get<bool>("sample_rate_override");
+                } catch (const ConfigException &) {
+                    throw StreamHandlerException(fmt::format("FlowHandler: 'device_map' config with device IP {} has an invalid 'sample_rate_override': it must be true or false", device));
+                }
+                if (sample_rate_override && !sample_rate.has_value()) {
+                    throw StreamHandlerException(fmt::format("FlowHandler: 'device_map' config with device IP {} has 'sample_rate_override' but no 'sample_rate'", device));
+                }
+            }
+            // keyed as devices are named, so a key written in IPv4-mapped form still matches its IPv4 device. A key
+            // in IPv4 form for the same device takes precedence
+            if (auto key = visor::input::flow::unmapped_ip(device); key == device || !devices->config_exists(key)) {
+                enrich_data[key] = enrich_device;
+                // the rate comes from the entry the name comes from, also when two IPv4-mapped spellings both apply
+                if (sample_rate.has_value()) {
+                    _device_sample_rates[key] = {*sample_rate, sample_rate_override};
+                } else {
+                    _device_sample_rates.erase(key);
+                }
+            }
         }
     }
 
@@ -149,7 +208,7 @@ void FlowStreamHandler::start()
 
     SummaryData summary_data;
     if (config_exists("exclude_ips_from_summarization")) {
-        parse_host_specs(config_get<StringList>("exclude_ips_from_summarization"), summary_data.ipv4_exclude_summary, summary_data.ipv6_exclude_summary);
+        parse_config_host_specs(config_get<StringList>("exclude_ips_from_summarization"), summary_data.ipv4_exclude_summary, summary_data.ipv6_exclude_summary);
     }
     if (config_exists("summarize_ips_by_asn") && config_get<bool>("summarize_ips_by_asn")) {
         summary_data.type = IpSummary::ByASN;
@@ -166,7 +225,7 @@ void FlowStreamHandler::start()
         if (summary_data.type == IpSummary::None) {
             summary_data.type = IpSummary::BySubnet;
         }
-        parse_host_specs(config_get<StringList>("subnets_for_summarization"), summary_data.ipv4_summary, summary_data.ipv6_summary);
+        parse_config_host_specs(config_get<StringList>("subnets_for_summarization"), summary_data.ipv4_summary, summary_data.ipv6_summary);
         // check ipv4 wildcard
         auto it_v4_remove = summary_data.ipv4_summary.end();
         for (auto it = summary_data.ipv4_summary.begin(); it != summary_data.ipv4_summary.end(); it++) {
@@ -210,17 +269,22 @@ void FlowStreamHandler::start()
 
     // Setup Filters
     if (config_exists("only_ips")) {
-        parse_host_specs(config_get<StringList>("only_ips"), _only_ipv4_list, _only_ipv6_list);
+        parse_config_host_specs(config_get<StringList>("only_ips"), _only_ipv4_list, _only_ipv6_list);
         _f_enabled.set(Filters::OnlyIps);
     }
 
     if (config_exists("only_device_interfaces")) {
         auto devices = config_get<std::shared_ptr<Configurable>>("only_device_interfaces");
         for (const auto &device : devices->get_all_keys()) {
-            if (pcpp::IPv4Address(device).isValid()) {
+            if (pcpp::IPv4Address::isValidIPv4Address(device)) {
                 _device_interfaces_list[device] = _parse_interfaces(devices->config_get<StringList>(device));
-            } else if (pcpp::IPv6Address(device).isValid()) {
-                _device_interfaces_list[device] = _parse_interfaces(devices->config_get<StringList>(device));
+            } else if (pcpp::IPv6Address::isValidIPv6Address(device)) {
+                // keyed as devices are named, so a key written in IPv4-mapped form still matches its IPv4 device. A
+                // key in IPv4 form for the same device takes precedence
+                auto interfaces = _parse_interfaces(devices->config_get<StringList>(device));
+                if (auto key = visor::input::flow::unmapped_ip(device); key == device || !devices->config_exists(key)) {
+                    _device_interfaces_list[key] = std::move(interfaces);
+                }
             } else {
                 throw StreamHandlerException(fmt::format("FlowHandler: 'only_device_interfaces' filter has an invalid device IP: {}", device));
             }
@@ -308,18 +372,18 @@ void FlowStreamHandler::process_sflow_cb(const SFSample &payload, [[maybe_unused
     if (payload.agent_addr.type == SFLADDRESSTYPE_IP_V4) {
         agentId = pcpp::IPv4Address(payload.agent_addr.address.ip_v4.addr).toString();
     } else if (payload.agent_addr.type == SFLADDRESSTYPE_IP_V6) {
-        agentId = pcpp::IPv6Address(payload.agent_addr.address.ip_v6.addr).toString();
+        agentId = visor::input::flow::unmapped_ip(pcpp::IPv6Address(payload.agent_addr.address.ip_v6.addr).toString());
     }
 
     FlowPacket packet(agentId, stamp);
 
     if (_f_enabled[Filters::OnlyDeviceInterfaces]) {
-        if (auto ipv4 = pcpp::IPv4Address(packet.device_id); ipv4.isValid() && std::none_of(_device_interfaces_list.begin(), _device_interfaces_list.end(), [packet](const auto &item) {
+        if (pcpp::IPv4Address::isValidIPv4Address(packet.device_id) && std::none_of(_device_interfaces_list.begin(), _device_interfaces_list.end(), [packet](const auto &item) {
                 return packet.device_id == item.first;
             })) {
             _metrics->process_filtered(stamp, payload.elements.size(), packet.device_id);
             return;
-        } else if (auto ipv6 = pcpp::IPv6Address(packet.device_id); ipv6.isValid() && std::none_of(_device_interfaces_list.begin(), _device_interfaces_list.end(), [packet](const auto &item) {
+        } else if (pcpp::IPv6Address::isValidIPv6Address(packet.device_id) && std::none_of(_device_interfaces_list.begin(), _device_interfaces_list.end(), [packet](const auto &item) {
                        return packet.device_id == item.first;
                    })) {
             _metrics->process_filtered(stamp, payload.elements.size(), packet.device_id);
@@ -339,19 +403,20 @@ void FlowStreamHandler::process_sflow_cb(const SFSample &payload, [[maybe_unused
             flow.is_ipv6 = true;
         }
 
-        flow.l4 = IP_PROTOCOL::UNKNOWN_IP;
+        flow.l4 = FLOW_IP_PROTOCOL::UNKNOWN_IP;
         switch (sample.dcd_ipProtocol) {
-        case IP_PROTOCOL::TCP:
-            flow.l4 = IP_PROTOCOL::TCP;
+        case FLOW_IP_PROTOCOL::TCP:
+            flow.l4 = FLOW_IP_PROTOCOL::TCP;
             break;
-        case IP_PROTOCOL::UDP:
-            flow.l4 = IP_PROTOCOL::UDP;
+        case FLOW_IP_PROTOCOL::UDP:
+            flow.l4 = FLOW_IP_PROTOCOL::UDP;
             break;
         }
 
+        flow.sampling_rate = sample.meanSkipCount;
         if (_sample_rate_scaling) {
             flow.packets = sample.meanSkipCount;
-            flow.payload_size = static_cast<size_t>(sample.meanSkipCount) * sample.sampledPacketSize;
+            flow.payload_size = static_cast<uint64_t>(sample.meanSkipCount) * sample.sampledPacketSize;
         } else {
             flow.packets = 1;
             flow.payload_size = sample.sampledPacketSize;
@@ -403,17 +468,23 @@ void FlowStreamHandler::process_netflow_cb(const std::string &senderIP, const NF
     FlowPacket packet(senderIP, stamp);
 
     if (_f_enabled[Filters::OnlyDeviceInterfaces]) {
-        if (auto ipv4 = pcpp::IPv4Address(packet.device_id); ipv4.isValid() && std::none_of(_device_interfaces_list.begin(), _device_interfaces_list.end(), [packet](const auto &item) {
+        if (pcpp::IPv4Address::isValidIPv4Address(packet.device_id) && std::none_of(_device_interfaces_list.begin(), _device_interfaces_list.end(), [packet](const auto &item) {
                 return packet.device_id == item.first;
             })) {
             _metrics->process_filtered(stamp, payload.flows.size(), packet.device_id);
             return;
-        } else if (auto ipv6 = pcpp::IPv6Address(packet.device_id); ipv6.isValid() && std::none_of(_device_interfaces_list.begin(), _device_interfaces_list.end(), [packet](const auto &item) {
+        } else if (pcpp::IPv6Address::isValidIPv6Address(packet.device_id) && std::none_of(_device_interfaces_list.begin(), _device_interfaces_list.end(), [packet](const auto &item) {
                        return packet.device_id == item.first;
                    })) {
             _metrics->process_filtered(stamp, payload.flows.size(), packet.device_id);
             return;
         }
+    }
+
+    // device_map's sample_rate: for flows the exporter sent no rate for, or for every flow with sample_rate_override
+    DeviceSampleRate device_sample_rate;
+    if (auto it = _device_sample_rates.find(packet.device_id); it != _device_sample_rates.end()) {
+        device_sample_rate = it->second;
     }
 
     for (const auto &sample : payload.flows) {
@@ -422,18 +493,23 @@ void FlowStreamHandler::process_netflow_cb(const std::string &senderIP, const NF
             flow.is_ipv6 = true;
         }
 
-        flow.l4 = IP_PROTOCOL::UNKNOWN_IP;
+        flow.l4 = FLOW_IP_PROTOCOL::UNKNOWN_IP;
         switch (sample.protocol) {
-        case IP_PROTOCOL::TCP:
-            flow.l4 = IP_PROTOCOL::TCP;
+        case FLOW_IP_PROTOCOL::TCP:
+            flow.l4 = FLOW_IP_PROTOCOL::TCP;
             break;
-        case IP_PROTOCOL::UDP:
-            flow.l4 = IP_PROTOCOL::UDP;
+        case FLOW_IP_PROTOCOL::UDP:
+            flow.l4 = FLOW_IP_PROTOCOL::UDP;
             break;
         }
 
+        flow.sampling_rate = sample.sampling_rate && !device_sample_rate.replaces_sent ? sample.sampling_rate : device_sample_rate.rate;
         flow.packets = sample.flow_packets;
         flow.payload_size = sample.flow_octets;
+        if (_sample_rate_scaling && flow.sampling_rate > 1) {
+            flow.packets = scale_count(flow.packets, flow.sampling_rate);
+            flow.payload_size = scale_count(flow.payload_size, flow.sampling_rate);
+        }
         flow.tos = sample.tos;
 
         flow.src_port = sample.src_port;
@@ -621,6 +697,8 @@ void FlowMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, [[mayb
         if (group_enabled(group::FlowMetrics::Counters)) {
             _devices_metrics[deviceId]->total += device.second->total;
             _devices_metrics[deviceId]->filtered += device.second->filtered;
+            _devices_metrics[deviceId]->unknownSamplingRate += device.second->unknownSamplingRate;
+            _devices_metrics[deviceId]->topSamplingRates.merge(device.second->topSamplingRates);
         }
 
         if (group_enabled(group::FlowMetrics::ByBytes) && group_enabled(group::FlowMetrics::TopInterfaces)) {
@@ -717,7 +795,7 @@ void FlowMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, [[mayb
     }
 }
 
-void FlowMetricsBucket::to_prometheus(std::stringstream &out, Metric::LabelMap add_labels) const
+void FlowMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels) const
 {
     std::shared_lock r_lock(_mutex);
 
@@ -734,12 +812,14 @@ void FlowMetricsBucket::to_prometheus(std::stringstream &out, Metric::LabelMap a
         device_labels["device"] = deviceId;
 
         if (group_enabled(group::FlowMetrics::Counters)) {
-            device.second->total.to_prometheus(out, device_labels);
-            device.second->filtered.to_prometheus(out, device_labels);
+            device.second->total.to_prometheus(ser, device_labels);
+            device.second->filtered.to_prometheus(ser, device_labels);
+            device.second->unknownSamplingRate.to_prometheus(ser, device_labels);
+            device.second->topSamplingRates.to_prometheus(ser, device_labels, [](const uint32_t &val) { return std::to_string(val); });
         }
 
         if (group_enabled(group::FlowMetrics::ByBytes) && group_enabled(group::FlowMetrics::TopInterfaces)) {
-            device.second->topInIfIndexBytes.to_prometheus(out, device_labels, [dev](const uint32_t &val) {
+            device.second->topInIfIndexBytes.to_prometheus(ser, device_labels, [dev](const uint32_t &val) {
                 if (dev) {
                     if (auto it = dev->interfaces.find(val); it != dev->interfaces.end()) {
                         return it->second.name;
@@ -747,7 +827,7 @@ void FlowMetricsBucket::to_prometheus(std::stringstream &out, Metric::LabelMap a
                 }
                 return std::to_string(val);
             });
-            device.second->topOutIfIndexBytes.to_prometheus(out, device_labels, [dev](const uint32_t &val) {
+            device.second->topOutIfIndexBytes.to_prometheus(ser, device_labels, [dev](const uint32_t &val) {
                 if (dev) {
                     if (auto it = dev->interfaces.find(val); it != dev->interfaces.end()) {
                         return it->second.name;
@@ -758,7 +838,7 @@ void FlowMetricsBucket::to_prometheus(std::stringstream &out, Metric::LabelMap a
         }
 
         if (group_enabled(group::FlowMetrics::ByPackets) && group_enabled(group::FlowMetrics::TopInterfaces)) {
-            device.second->topInIfIndexPackets.to_prometheus(out, device_labels, [dev](const uint32_t &val) {
+            device.second->topInIfIndexPackets.to_prometheus(ser, device_labels, [dev](const uint32_t &val) {
                 if (dev) {
                     if (auto it = dev->interfaces.find(val); it != dev->interfaces.end()) {
                         return it->second.name;
@@ -766,7 +846,7 @@ void FlowMetricsBucket::to_prometheus(std::stringstream &out, Metric::LabelMap a
                 }
                 return std::to_string(val);
             });
-            device.second->topOutIfIndexPackets.to_prometheus(out, device_labels, [dev](const uint32_t &val) {
+            device.second->topOutIfIndexPackets.to_prometheus(ser, device_labels, [dev](const uint32_t &val) {
                 if (dev) {
                     if (auto it = dev->interfaces.find(val); it != dev->interfaces.end()) {
                         return it->second.name;
@@ -788,12 +868,12 @@ void FlowMetricsBucket::to_prometheus(std::stringstream &out, Metric::LabelMap a
 
             if (group_enabled(group::FlowMetrics::Cardinality)) {
                 if (group_enabled(group::FlowMetrics::Conversations)) {
-                    interface.second->conversationsCard.to_prometheus(out, device_labels);
+                    interface.second->conversationsCard.to_prometheus(ser, device_labels);
                 }
-                interface.second->srcIPCard.to_prometheus(out, interface_labels);
-                interface.second->dstIPCard.to_prometheus(out, interface_labels);
-                interface.second->srcPortCard.to_prometheus(out, interface_labels);
-                interface.second->dstPortCard.to_prometheus(out, interface_labels);
+                interface.second->srcIPCard.to_prometheus(ser, interface_labels);
+                interface.second->dstIPCard.to_prometheus(ser, interface_labels);
+                interface.second->srcPortCard.to_prometheus(ser, interface_labels);
+                interface.second->dstPortCard.to_prometheus(ser, interface_labels);
             }
 
             for (auto &count_dir : interface.second->counters) {
@@ -804,12 +884,12 @@ void FlowMetricsBucket::to_prometheus(std::stringstream &out, Metric::LabelMap a
                     continue;
                 }
                 if (group_enabled(group::FlowMetrics::Counters)) {
-                    count_dir.second.UDP.to_prometheus(out, interface_labels);
-                    count_dir.second.TCP.to_prometheus(out, interface_labels);
-                    count_dir.second.OtherL4.to_prometheus(out, interface_labels);
-                    count_dir.second.IPv4.to_prometheus(out, interface_labels);
-                    count_dir.second.IPv6.to_prometheus(out, interface_labels);
-                    count_dir.second.total.to_prometheus(out, interface_labels);
+                    count_dir.second.UDP.to_prometheus(ser, interface_labels);
+                    count_dir.second.TCP.to_prometheus(ser, interface_labels);
+                    count_dir.second.OtherL4.to_prometheus(ser, interface_labels);
+                    count_dir.second.IPv4.to_prometheus(ser, interface_labels);
+                    count_dir.second.IPv6.to_prometheus(ser, interface_labels);
+                    count_dir.second.total.to_prometheus(ser, interface_labels);
                 }
             }
 
@@ -821,26 +901,26 @@ void FlowMetricsBucket::to_prometheus(std::stringstream &out, Metric::LabelMap a
                     continue;
                 }
                 if (group_enabled(group::FlowMetrics::TopIPs)) {
-                    top_dir.second.topSrcIP.to_prometheus(out, interface_labels);
-                    top_dir.second.topDstIP.to_prometheus(out, interface_labels);
+                    top_dir.second.topSrcIP.to_prometheus(ser, interface_labels);
+                    top_dir.second.topDstIP.to_prometheus(ser, interface_labels);
                 }
                 if (group_enabled(group::FlowMetrics::TopPorts)) {
-                    top_dir.second.topSrcPort.to_prometheus(out, interface_labels);
-                    top_dir.second.topDstPort.to_prometheus(out, interface_labels);
+                    top_dir.second.topSrcPort.to_prometheus(ser, interface_labels);
+                    top_dir.second.topDstPort.to_prometheus(ser, interface_labels);
                 }
                 if (group_enabled(group::FlowMetrics::TopIPPorts)) {
-                    top_dir.second.topSrcIPPort.to_prometheus(out, interface_labels);
-                    top_dir.second.topDstIPPort.to_prometheus(out, interface_labels);
+                    top_dir.second.topSrcIPPort.to_prometheus(ser, interface_labels);
+                    top_dir.second.topDstIPPort.to_prometheus(ser, interface_labels);
                 }
                 if (group_enabled(group::FlowMetrics::TopTos)) {
-                    top_dir.second.topDSCP.to_prometheus(out, interface_labels, [](const uint8_t &val) {
+                    top_dir.second.topDSCP.to_prometheus(ser, interface_labels, [](const uint8_t &val) {
                         if (DscpNames.find(val) != DscpNames.end()) {
                             return DscpNames[val];
                         } else {
                             return std::to_string(val);
                         }
                     });
-                    top_dir.second.topECN.to_prometheus(out, interface_labels, [](const uint8_t &val) {
+                    top_dir.second.topECN.to_prometheus(ser, interface_labels, [](const uint8_t &val) {
                         if (EcnNames.find(val) != EcnNames.end()) {
                             return EcnNames[val];
                         } else {
@@ -852,33 +932,33 @@ void FlowMetricsBucket::to_prometheus(std::stringstream &out, Metric::LabelMap a
 
             if (group_enabled(group::FlowMetrics::ByBytes)) {
                 if (group_enabled(group::FlowMetrics::TopGeo)) {
-                    interface.second->topN.first.topGeoLoc.to_prometheus(out, interface_labels, [](Metric::LabelMap &l, const std::string &key, const visor::geo::City &val) {
+                    interface.second->topN.first.topGeoLoc.to_prometheus(ser, interface_labels, [](Metric::LabelMap &l, const std::string &key, const visor::geo::City &val) {
                         l[key] = val.location;
                         if (!val.latitude.empty() && !val.longitude.empty()) {
                             l["lat"] = val.latitude;
                             l["lon"] = val.longitude;
                         }
                     });
-                    interface.second->topN.first.topASN.to_prometheus(out, interface_labels);
+                    interface.second->topN.first.topASN.to_prometheus(ser, interface_labels);
                 }
                 if (group_enabled(group::FlowMetrics::Conversations)) {
-                    interface.second->topN.first.topConversations.to_prometheus(out, interface_labels);
+                    interface.second->topN.first.topConversations.to_prometheus(ser, interface_labels);
                 }
             }
 
             if (group_enabled(group::FlowMetrics::ByPackets)) {
                 if (group_enabled(group::FlowMetrics::TopGeo)) {
-                    interface.second->topN.second.topGeoLoc.to_prometheus(out, interface_labels, [](Metric::LabelMap &l, const std::string &key, const visor::geo::City &val) {
+                    interface.second->topN.second.topGeoLoc.to_prometheus(ser, interface_labels, [](Metric::LabelMap &l, const std::string &key, const visor::geo::City &val) {
                         l[key] = val.location;
                         if (!val.latitude.empty() && !val.longitude.empty()) {
                             l["lat"] = val.latitude;
                             l["lon"] = val.longitude;
                         }
                     });
-                    interface.second->topN.second.topASN.to_prometheus(out, interface_labels);
+                    interface.second->topN.second.topASN.to_prometheus(ser, interface_labels);
                 }
                 if (group_enabled(group::FlowMetrics::Conversations)) {
-                    interface.second->topN.second.topConversations.to_prometheus(out, interface_labels);
+                    interface.second->topN.second.topConversations.to_prometheus(ser, interface_labels);
                 }
             }
         }
@@ -904,6 +984,8 @@ void FlowMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, times
         if (group_enabled(group::FlowMetrics::Counters)) {
             device.second->total.to_opentelemetry(scope, start_ts, end_ts, device_labels);
             device.second->filtered.to_opentelemetry(scope, start_ts, end_ts, device_labels);
+            device.second->unknownSamplingRate.to_opentelemetry(scope, start_ts, end_ts, device_labels);
+            device.second->topSamplingRates.to_opentelemetry(scope, start_ts, end_ts, device_labels, [](const uint32_t &val) { return std::to_string(val); });
         }
 
         if (group_enabled(group::FlowMetrics::ByBytes) && group_enabled(group::FlowMetrics::TopInterfaces)) {
@@ -1071,6 +1153,8 @@ void FlowMetricsBucket::to_json(json &j) const
         if (group_enabled(group::FlowMetrics::Counters)) {
             device.second->total.to_json(j["devices"][deviceId]);
             device.second->filtered.to_json(j["devices"][deviceId]);
+            device.second->unknownSamplingRate.to_json(j["devices"][deviceId]);
+            device.second->topSamplingRates.to_json(j["devices"][deviceId], [](const uint32_t &val) { return std::to_string(val); });
         }
 
         if (group_enabled(group::FlowMetrics::ByBytes) && group_enabled(group::FlowMetrics::TopInterfaces)) {
@@ -1236,6 +1320,11 @@ void FlowMetricsBucket::process_flow(bool deep, const FlowPacket &payload, FlowC
     for (const auto &flow : payload.flow_data) {
         if (group_enabled(group::FlowMetrics::Counters)) {
             ++device_flow->total;
+            if (flow.sampling_rate) {
+                device_flow->topSamplingRates.update(flow.sampling_rate);
+            } else {
+                ++device_flow->unknownSamplingRate;
+            }
         }
         if (flow.if_in_index.has_value()) {
             if (!device_flow->interfaces.count(flow.if_in_index.value())) {
@@ -1302,10 +1391,10 @@ void FlowMetricsBucket::process_interface(bool deep, FlowInterface *iface, const
         }
 
         switch (flow.l4) {
-        case IP_PROTOCOL::UDP:
+        case FLOW_IP_PROTOCOL::UDP:
             iface->counters.at(type).UDP += aggregator;
             break;
-        case IP_PROTOCOL::TCP:
+        case FLOW_IP_PROTOCOL::TCP:
             iface->counters.at(type).TCP += aggregator;
             break;
         default:
@@ -1319,7 +1408,7 @@ void FlowMetricsBucket::process_interface(bool deep, FlowInterface *iface, const
     }
 
     auto proto = network::Protocol::TCP;
-    if (flow.l4 == IP_PROTOCOL::UDP) {
+    if (flow.l4 == FLOW_IP_PROTOCOL::UDP) {
         proto = network::Protocol::UDP;
     }
 
@@ -1363,7 +1452,7 @@ void FlowMetricsBucket::process_interface(bool deep, FlowInterface *iface, const
     std::string application_src;
     std::string application_dst;
     std::string ip;
-    if (!flow.is_ipv6 && flow.ipv4_in.isValid()) {
+    if (!flow.is_ipv6 && flow.ipv4_in != pcpp::IPv4Address::Zero) {
         group_enabled(group::FlowMetrics::Cardinality) ? iface->srcIPCard.update(flow.ipv4_in.toInt()) : void();
         if (auto ipv4 = cache.lru_ipv4_list.getValue(flow.ipv4_in.toInt()); ipv4.has_value()) {
             ip = ipv4.value();
@@ -1379,7 +1468,7 @@ void FlowMetricsBucket::process_interface(bool deep, FlowInterface *iface, const
             iface->directionTopN.at(type).topSrcIPPort.update(application_src, aggregator);
         }
         _process_geo_metrics(iface, type, flow.ipv4_in, aggregator);
-    } else if (flow.is_ipv6 && flow.ipv6_in.isValid()) {
+    } else if (flow.is_ipv6 && flow.ipv6_in != pcpp::IPv6Address::Zero) {
         group_enabled(group::FlowMetrics::Cardinality) ? iface->srcIPCard.update(reinterpret_cast<const void *>(flow.ipv6_in.toBytes()), 16) : void();
         auto ipv6_str = flow.ipv6_in.toString();
         if (auto ipv6 = cache.lru_ipv6_list.getValue(ipv6_str); ipv6.has_value()) {
@@ -1397,7 +1486,7 @@ void FlowMetricsBucket::process_interface(bool deep, FlowInterface *iface, const
         }
         _process_geo_metrics(iface, type, flow.ipv6_in, aggregator);
     }
-    if (!flow.is_ipv6 && flow.ipv4_out.isValid()) {
+    if (!flow.is_ipv6 && flow.ipv4_out != pcpp::IPv4Address::Zero) {
         group_enabled(group::FlowMetrics::Cardinality) ? iface->dstIPCard.update(flow.ipv4_out.toInt()) : void();
         if (auto ipv4 = cache.lru_ipv4_list.getValue(flow.ipv4_out.toInt()); ipv4.has_value()) {
             ip = ipv4.value();
@@ -1413,7 +1502,7 @@ void FlowMetricsBucket::process_interface(bool deep, FlowInterface *iface, const
             iface->directionTopN.at(type).topDstIPPort.update(application_dst, aggregator);
         }
         _process_geo_metrics(iface, type, flow.ipv4_out, aggregator);
-    } else if (flow.is_ipv6 && flow.ipv6_out.isValid()) {
+    } else if (flow.is_ipv6 && flow.ipv6_out != pcpp::IPv6Address::Zero) {
         group_enabled(group::FlowMetrics::Cardinality) ? iface->dstIPCard.update(reinterpret_cast<const void *>(flow.ipv6_out.toBytes()), 16) : void();
         auto ipv6_str = flow.ipv6_out.toString();
         if (auto ipv6 = cache.lru_ipv6_list.getValue(ipv6_str); ipv6.has_value()) {

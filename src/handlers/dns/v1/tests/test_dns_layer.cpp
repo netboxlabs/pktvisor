@@ -2,6 +2,14 @@
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/catch_test_visor.hpp>
 
+#include <catch2/otel_helpers.hpp>
+#include <opentelemetry/proto/metrics/v1/metrics.pb.h>
+#include <functional>
+#include <optional>
+#include <sstream>
+#include <thread>
+#include <utility>
+
 #include "DnsStreamHandler.h"
 #include "GeoDB.h"
 #include "PcapInputStream.h"
@@ -37,7 +45,7 @@ TEST_CASE("Ensure we use only pktvisor DnsLayer", "[pcap][ipv4][dns]")
     pcpp::RawPacket rawPacket;
 
     while (reader->getNextPacket(rawPacket)) {
-        pcpp::Packet dnsRequest(&rawPacket, pcpp::TCP | pcpp::UDP);
+        pcpp::Packet dnsRequest(&rawPacket, pcpp::OsiModelTransportLayer);
         if (dnsRequest.isPacketOfType(pcpp::UDP)) {
             CHECK(dnsRequest.getLayerOfType<pcpp::UdpLayer>() != nullptr);
         } else {
@@ -125,6 +133,85 @@ TEST_CASE("Parse DNS TCP IPv4 tests", "[pcap][ipv4][tcp][dns]")
     CHECK(counters.replies.value() == 210);
     CHECK(j["top_qname2"][0]["name"] == ".test.com");
     CHECK(j["top_qname2"][0]["estimate"] == 420);
+}
+
+TEST_CASE("Parse DNS TCP connections the capture joined without their SYN", "[pcap][ipv4][tcp][dns]")
+{
+    // no SYN in this capture: PcapPlusPlus skips the empty ACK before each query and opens the connection on it
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp_no_syn.pcap");
+    stream.config_set("bpf", "");
+
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    DnsStreamHandler dns_handler{"dns-test", stream_proxy, &c};
+
+    dns_handler.start();
+    stream.start();
+    dns_handler.stop();
+    stream.stop();
+
+    auto counters = dns_handler.metrics()->bucket(0)->counters();
+
+    CHECK(counters.queries.value() == 10);
+    CHECK(counters.replies.value() == 10);
+    CHECK(counters.xacts_total.value() == 10);
+    CHECK(counters.xacts_timed_out.value() == 0);
+}
+
+TEST_CASE("Parse DNS TCP replies at the time of their own packet", "[pcap][ipv4][tcp][dns]")
+{
+    // one connection, three transactions: answered in 2 ms, in 500 ms, and after 6 s, past the 5 s transaction TTL
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp_slow_replies.pcap");
+    stream.config_set("bpf", "");
+
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    DnsStreamHandler dns_handler{"dns-test", stream_proxy, &c};
+
+    dns_handler.start();
+    stream.start();
+    dns_handler.stop();
+    stream.stop();
+
+    auto counters = dns_handler.metrics()->bucket(0)->counters();
+
+    CHECK(counters.queries.value() == 3);
+    CHECK(counters.replies.value() == 3);
+    CHECK(counters.xacts_total.value() == 2);
+    CHECK(counters.xacts_timed_out.value() == 1);
+}
+
+TEST_CASE("Parse DNS TCP replies in the direction of the side that sent them", "[pcap][ipv4][tcp][dns]")
+{
+    // the host answers two queries on one connection. Its first reply arrives out of order, and PcapPlusPlus releases
+    // the reply's tail while it processes the client's next query
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp_reordered_reply.pcap");
+    stream.config_set("bpf", "");
+    stream.config_set("host_spec", "127.0.0.2/32");
+    stream.parse_host_spec();
+
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    DnsStreamHandler dns_handler{"dns-test", stream_proxy, &c};
+
+    dns_handler.start();
+    stream.start();
+    dns_handler.stop();
+    stream.stop();
+
+    auto counters = dns_handler.metrics()->bucket(0)->counters();
+
+    CHECK(counters.queries.value() == 2);
+    CHECK(counters.replies.value() == 2);
+    CHECK(counters.xacts_total.value() == 2);
+    CHECK(counters.xacts_in.value() == 2);
+    CHECK(counters.xacts_out.value() == 0);
 }
 
 TEST_CASE("Parse DNS UDP IPv6 tests", "[pcap][ipv6][udp][dns]")
@@ -1052,4 +1139,155 @@ TEST_CASE("DNS Filters: only_rcode with predicate", "[pcap][dns][filter]")
 
     nlohmann::json j;
     dns_handler_2.metrics()->bucket(0)->to_json(j);
+}
+
+TEST_CASE("dns to_prometheus and to_opentelemetry backends", "[pcap][dns][backends]")
+{
+    visor::input::pcap::PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_udp.pcap");
+    stream.config_set("bpf", "");
+
+    visor::Config c;
+    c.config_set<uint64_t>("num_periods", 1);
+    auto stream_proxy = stream.add_event_proxy(c);
+    visor::handler::dns::DnsStreamHandler handler{"dns-test", stream_proxy, &c};
+
+    handler.start();
+    stream.start();
+    handler.stop();
+    stream.stop();
+
+    // Counter values match the existing "Parse DNS UDP IPv4 tests" case:
+    // UDP=140, IPv4=140, queries=70, replies=70.
+    visor::PrometheusSerializer prom;
+    handler.metrics()->bucket(0)->to_prometheus(prom, {});
+    auto prom_text = prom.finalize();
+    CHECK(prom_text.find("dns_wire_packets_udp{} 140") != std::string::npos);
+    CHECK(prom_text.find("dns_wire_packets_ipv4{} 140") != std::string::npos);
+    CHECK(prom_text.find("dns_wire_packets_queries{} 70") != std::string::npos);
+    CHECK(prom_text.find("dns_wire_packets_replies{} 70") != std::string::npos);
+
+    opentelemetry::proto::metrics::v1::ScopeMetrics scope;
+    timespec start_ts{}, end_ts{};
+    handler.metrics()->bucket(0)->to_opentelemetry(scope, start_ts, end_ts, {});
+    using visor::test::otel_gauge_value;
+    CHECK(otel_gauge_value(scope, "dns_wire_packets_udp") == 140);
+    CHECK(otel_gauge_value(scope, "dns_wire_packets_queries") == 70);
+    CHECK(otel_gauge_value(scope, "dns_wire_packets_replies") == 70);
+}
+
+TEST_CASE("DNS v1 process_dns_layer(l3,l4,QR) shallow overload", "[dns][unit]")
+{
+    // Exercises the no-payload overload of DnsMetricsBucket::process_dns_layer
+    // that's used when full packet info isn't available (e.g. filter pre-pass).
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_udp_tcp_random.pcap");
+    stream.config_set("bpf", "");
+
+    visor::Config c;
+    c.config_set<uint64_t>("num_periods", 1);
+    auto stream_proxy = stream.add_event_proxy(c);
+    visor::handler::dns::DnsStreamHandler handler{"dns-unit", stream_proxy, &c};
+    handler.start();
+
+    auto *bucket = const_cast<visor::handler::dns::DnsMetricsBucket *>(handler.metrics()->bucket(0));
+    // Snapshot counters before our direct calls so we can assert deltas
+    // independent of what the existing PCAP feed already produced.
+    using visor::test::otel_gauge_value;
+    auto snapshot = [&](const std::string &name) {
+        opentelemetry::proto::metrics::v1::ScopeMetrics s;
+        timespec st{}, et{};
+        bucket->to_opentelemetry(s, st, et, {});
+        return otel_gauge_value(s, name);
+    };
+    auto q0 = snapshot("dns_wire_packets_queries");
+    auto r0 = snapshot("dns_wire_packets_replies");
+    auto u0 = snapshot("dns_wire_packets_udp");
+    auto t0 = snapshot("dns_wire_packets_tcp");
+
+    // Two UDP queries, one UDP response, one TCP query → +3 queries, +1 reply,
+    // +3 udp, +1 tcp.
+    bucket->process_dns_layer(pcpp::UDP, visor::handler::dns::Protocol::PCPP_UDP, visor::lib::dns::QR::query);
+    bucket->process_dns_layer(pcpp::UDP, visor::handler::dns::Protocol::PCPP_UDP, visor::lib::dns::QR::query);
+    bucket->process_dns_layer(pcpp::UDP, visor::handler::dns::Protocol::PCPP_UDP, visor::lib::dns::QR::response);
+    bucket->process_dns_layer(pcpp::TCP, visor::handler::dns::Protocol::PCPP_TCP, visor::lib::dns::QR::query);
+
+    CHECK(snapshot("dns_wire_packets_queries") == q0 + 3);
+    CHECK(snapshot("dns_wire_packets_replies") == r0 + 1);
+    CHECK(snapshot("dns_wire_packets_udp") == u0 + 3);
+    CHECK(snapshot("dns_wire_packets_tcp") == t0 + 1);
+
+    handler.stop();
+}
+
+namespace {
+
+// Sends an NXDOMAIN response for nonexistent.google.com and then a NOERROR one for play.google.com to a handler that
+// configure sets up on this thread, as the admin API loads a policy, each from a thread of its own, as two captures
+// would. Both have the same flow key and timestamp, so the filter's cache of the parsed packet cannot tell them apart.
+// Returns the handler's NX and NOERROR counts.
+std::pair<uint64_t, uint64_t> count_from_two_capture_threads(const std::function<void(DnsStreamHandler &)> &configure)
+{
+    std::unique_ptr<pcpp::IFileReaderDevice> reader(pcpp::IFileReaderDevice::getReader("tests/fixtures/dns_udp_mixed_rcode.pcap"));
+    REQUIRE(reader->open());
+    std::optional<pcpp::RawPacket> nx, no_error;
+    pcpp::RawPacket raw;
+    while (reader->getNextPacket(raw) && !(nx && no_error)) {
+        pcpp::Packet packet(&raw);
+        auto dns = packet.getLayerOfType<pcpp::DnsLayer>();
+        if (!dns || !dns->getDnsHeader()->queryOrResponse || !dns->getFirstQuery()) {
+            continue;
+        }
+        auto name = dns->getFirstQuery()->getName();
+        if (dns->getDnsHeader()->responseCode == NXDomain && name == "nonexistent.google.com" && !nx) {
+            nx.emplace(raw);
+        } else if (dns->getDnsHeader()->responseCode == NoError && name == "play.google.com" && !no_error) {
+            no_error.emplace(raw);
+        }
+    }
+    reader->close();
+    REQUIRE(nx);
+    REQUIRE(no_error);
+
+    PcapInputStream stream{"pcap-test"};
+    visor::Config c;
+    auto proxy = static_cast<PcapInputEventProxy *>(stream.add_event_proxy(c));
+    c.config_set<uint64_t>("num_periods", 1);
+    DnsStreamHandler dns_handler{"dns-test", proxy, &c};
+    configure(dns_handler);
+    dns_handler.start();
+
+    timespec stamp;
+    std::timespec_get(&stamp, TIME_UTC);
+    auto capture = [&](pcpp::Packet &packet) {
+        std::thread([&] { proxy->process_udp_packet_cb(packet, PacketDirection::fromHost, pcpp::IPv4, 42, stamp); }).join();
+    };
+    pcpp::Packet nx_packet(&*nx);
+    pcpp::Packet no_error_packet(&*no_error);
+    capture(nx_packet);
+    capture(no_error_packet);
+    dns_handler.stop();
+
+    auto counters = dns_handler.metrics()->bucket(0)->counters();
+    return {counters.NX.value(), counters.RNOERROR.value()};
+}
+
+}
+
+TEST_CASE("DNS Filters: only_rcode reads each capture thread's own packet", "[pcap][dns]")
+{
+    auto [nx, no_error] = count_from_two_capture_threads([](DnsStreamHandler &handler) {
+        handler.config_set<uint64_t>("only_rcode", NoError);
+    });
+    CHECK(nx == 0);
+    CHECK(no_error == 1);
+}
+
+TEST_CASE("DNS Filters: only_qname reads each capture thread's own packet", "[pcap][dns]")
+{
+    auto [nx, no_error] = count_from_two_capture_threads([](DnsStreamHandler &handler) {
+        handler.config_set<visor::Configurable::StringList>("only_qname", {"play.google.com"});
+    });
+    CHECK(nx == 0);
+    CHECK(no_error == 1);
 }

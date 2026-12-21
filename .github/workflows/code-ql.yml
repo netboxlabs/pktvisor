@@ -1,15 +1,30 @@
-#
 name: "CodeQL"
 
-on:
+# Scans C/C++ with CodeQL on every pull request to develop, on every push to
+# develop, and nightly, without building the code (build-mode: none).
+#
+# Code scanning compares a pull request with every analysis develop has, which
+# it names by workflow file and category, and the code scanning ruleset waits
+# until each one has a result for the pull request. Keep this file name, the
+# job ID `analyze`, the job without a matrix and the category `/language:cpp`,
+# so the pull request's result matches the one on develop. Changing any of
+# them can leave pull requests waiting for the old analysis.
+#
+# No path filter: a pull request that never gets a C/C++ result cannot merge
+# once the ruleset is active.
 
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop]
   schedule:
-  #run 5 minutes after midnight daily
+    # 5 minutes after midnight UTC, daily
     - cron: '5 0 * * *'
 
 jobs:
   analyze:
-    name: Analyze
+    name: Analyze (cpp)
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -18,82 +33,20 @@ jobs:
 
     strategy:
       fail-fast: false
-      #matrix:
-      #  language: [ 'cpp', 'go', 'python' ]
-        # CodeQL supports [ 'cpp', 'csharp', 'go', 'java', 'javascript', 'python', 'ruby' ]
-        # Learn more about CodeQL language support at https://aka.ms/codeql-docs/language-support
-
-    env:
-      CC: gcc-10
-      CXX: g++-10
-      CONAN_USER_HOME: "${{github.workspace}}"
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v3
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-    # Initializes the CodeQL tools for scanning.
     - name: Initialize CodeQL
-      uses: github/codeql-action/init@v2
+      uses: github/codeql-action/init@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
       with:
         languages: 'cpp'
-        # If you wish to specify custom queries, you can do so here or in a config file.
-        # By default, queries listed here will override any specified in a config file.
-        # Prefix the list here with "+" to use these queries and those in the config file.
-        
-        # Details on CodeQL's query packs refer to : https://docs.github.com/en/code-security/code-scanning/automatically-scanning-your-code-for-vulnerabilities-and-errors/configuring-code-scanning#using-queries-in-ql-packs
-        # queries: security-extended,security-and-quality
-        queries: ns1/NS1QLPacks/codeql/cpp/NS1-security.qls@main
-        config-file: ns1/NS1QLPacks/codeql/NS1-codeql-config.yml@main
-        
-    # Autobuild attempts to build any compiled languages  (C/C++, C#, or Java).
-    # If this step fails, then you should remove it and run the build manually (see below)
-    # - name: Autobuild
-    #   uses: github/codeql-action/autobuild@v2
-
-    # ℹ️ Command-line programs to run using the OS shell.
-    # 📚 See https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#jobsjob_idstepsrun
-
-    #   If the Autobuild fails above, remove it and uncomment the following three lines. 
-    #   modify them (or add more) to build your code if your project, please refer to the EXAMPLE below for guidance.
-
-    - run: |
-        # Run Build - set up dependencies, env vars, compile, and make test
-        #install conan
-        pip install --no-cache-dir 'conan==1.61.0' --force-reinstall
-        # create conan config
-        CONAN_V2_MODE=1 conan config init
-        conan config set general.revisions_enabled=1
-        # add custom compiler settings for libc
-        python3 -c 'import yaml; p = "${{env.CONAN_USER_HOME}}/.conan/settings.yml"; d = yaml.safe_load(open(p)); d["compiler"]["gcc"]["libc"] = ["None", "glibc", "musl"]; yaml.safe_dump(d, open(p, "w"))'
-        # Create Conan host profile
-        cat > "${{env.CONAN_USER_HOME}}/.conan/profiles/host" << "EOF"
-        [settings]
-        os=Linux
-        os_build=Linux
-        arch=${{matrix.conan_arch}}
-        arch_build=x86_64
-        compiler=gcc
-        compiler.version=11
-        compiler.libcxx=libstdc++11
-        compiler.libc=musl
-        build_type=Release
-        [options]
-        pcapplusplus:with_musl=True
-        [build_requires]
-        [env]
-        CC=${{github.workspace}}/toolchain/bin/${{matrix.cc}}
-        CXX=${{github.workspace}}/toolchain/bin/${{matrix.cxx}}
-        LDFLAGS=${{matrix.ldflags}}
-        EOF
-        # clone the repository, not sure if this needs to be done
-        git clone https://github.com/orb-community/pktvisor.git
-        cd pktvisor
-        mkdir build && cd build
-        # configure and handle dependencies
-        cmake -DCMAKE_BUILD_TYPE=Release ..
-        # build and run tests
-        make all test
+        build-mode: none
+        queries: ./.github/codeql/security.qls
+        config-file: ./.github/codeql/config.yml
 
     - name: Perform CodeQL Analysis
-      uses: github/codeql-action/analyze@v2
+      uses: github/codeql-action/analyze@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+      with:
+        category: "/language:cpp"

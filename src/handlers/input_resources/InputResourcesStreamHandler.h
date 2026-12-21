@@ -5,6 +5,7 @@
 #pragma once
 
 #include "AbstractMetricsManager.h"
+#include "PrometheusSerializer.h"
 #include "DnstapInputStream.h"
 #include "FlowInputStream.h"
 #include "MockInputStream.h"
@@ -12,7 +13,6 @@
 #include "PcapInputStream.h"
 #include "StreamHandler.h"
 #include "ThreadMonitor.h"
-#include <Corrade/Utility/Debug.h>
 #include <limits>
 #include <string>
 
@@ -52,7 +52,7 @@ public:
 
     void specialized_merge(const AbstractMetricsBucket &other, Metric::Aggregate agg_operator) override;
     void to_json(json &j) const override;
-    void to_prometheus(std::stringstream &out, Metric::LabelMap add_labels = {}) const override;
+    void to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels = {}) const override;
     void to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start_ts, timespec &end_ts, Metric::LabelMap add_labels = {}) const override;
     void update_topn_metrics(size_t, uint64_t) override
     {
@@ -89,6 +89,8 @@ class InputResourcesStreamHandler final : public visor::StreamMetricsHandler<Inp
     ThreadMonitor _monitor;
     time_t _timer;
     timespec _timestamp;
+    // the input this handler measures, whose share of each policy's handlers it counts
+    std::string _input_name;
 
     PcapInputEventProxy *_pcap_proxy{nullptr};
     DnstapInputEventProxy *_dnstap_proxy{nullptr};
@@ -115,6 +117,11 @@ public:
     ~InputResourcesStreamHandler() = default;
 
     // visor::AbstractModule
+    std::vector<std::string> own_label_names() const override
+    {
+        return {};
+    }
+
     std::string schema_key() const override
     {
         return "input_resources";

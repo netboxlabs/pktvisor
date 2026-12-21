@@ -1,10 +1,6 @@
 message(STATUS "Handler Module: Net")
 
-set_directory_properties(PROPERTIES CORRADE_USE_PEDANTIC_FLAGS ON)
-
-corrade_add_static_plugin(VisorHandlerNet
-        ${CMAKE_CURRENT_BINARY_DIR}
-        NetHandler.conf
+add_library(VisorHandlerNet STATIC
         NetHandlerModulePlugin.cpp
         NetStreamHandler.cpp)
 add_library(Visor::Handler::Net ALIAS VisorHandlerNet)
@@ -35,9 +31,11 @@ else()
             tests/test_json_schema.cpp)
 endif()
 
+find_package(nlohmann_json_schema_validator REQUIRED)
+
 target_link_libraries(unit-tests-handler-net
         PRIVATE
-        ${CONAN_LIBS_JSON-SCHEMA-VALIDATOR}
+        nlohmann_json_schema_validator
         Visor::Handler::Net
         Visor::Handler::Dns
         Visor::Lib::Test)

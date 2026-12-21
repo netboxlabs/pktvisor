@@ -6,27 +6,23 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <deque>
 #include <exception>
 #include <nlohmann/json.hpp>
-#ifdef __GNUC__
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wzero-as-null-pointer-constant"
-#endif
-#include <jsf.h>
-#ifdef __GNUC__
-#pragma GCC diagnostic pop
-#endif
 #include "Configurable.h"
 #include "Metrics.h"
+#include "PrometheusSerializer.h"
 #include <bitset>
+#include <optional>
 #include <shared_mutex>
 #include <sstream>
-#include <unordered_map>
 
 namespace visor {
 
 constexpr size_t GROUP_SIZE = 64;
+// The length of a metrics window, in seconds.
+constexpr unsigned int METRICS_PERIOD_SEC = 60;
 typedef uint32_t MetricGroupIntType;
 
 using json = nlohmann::json;
@@ -34,14 +30,40 @@ using json = nlohmann::json;
 class PeriodException : public std::runtime_error
 {
 public:
-    PeriodException(const char *msg)
+    enum class Reason {
+        // the period is in range but not held: not accumulated yet, or no longer held
+        NotHeld,
+        // the period is outside the periods the handler keeps, so it is never held
+        OutOfRange,
+    };
+
+    PeriodException(const char *msg, Reason reason = Reason::NotHeld, uint64_t last_period = 0)
         : std::runtime_error(msg)
+        , _reason(reason)
+        , _last_period(last_period)
     {
     }
-    PeriodException(const std::string &msg)
+    PeriodException(const std::string &msg, Reason reason = Reason::NotHeld, uint64_t last_period = 0)
         : std::runtime_error(msg)
+        , _reason(reason)
+        , _last_period(last_period)
     {
     }
+
+    Reason reason() const
+    {
+        return _reason;
+    }
+
+    // for OutOfRange, the last period in the range the message names
+    uint64_t last_period() const
+    {
+        return _last_period;
+    }
+
+private:
+    Reason _reason;
+    uint64_t _last_period;
 };
 
 using namespace std::chrono;
@@ -64,6 +86,17 @@ private:
     unsigned int _period_length = 0;
     bool _read_only = false;
     bool _recorded_stream = false;
+
+    // the caller holds _base_mutex: a second shared lock taken while a writer waits never returns
+    unsigned int _period_length_unlocked() const
+    {
+        if (_read_only || _recorded_stream) {
+            return _period_length;
+        }
+        timespec now;
+        timespec_get(&now, TIME_UTC);
+        return now.tv_sec - _start_tstamp.tv_sec;
+    }
 
 protected:
     const std::bitset<GROUP_SIZE> *_groups{nullptr};
@@ -103,12 +136,7 @@ public:
     unsigned int period_length() const
     {
         std::shared_lock r_lock(_base_mutex);
-        if (_read_only || _recorded_stream) {
-            return _period_length;
-        }
-        timespec now;
-        timespec_get(&now, TIME_UTC);
-        return now.tv_sec - _start_tstamp.tv_sec;
+        return _period_length_unlocked();
     }
 
     void set_start_tstamp(timespec stamp)
@@ -181,7 +209,7 @@ public:
             std::unique_lock w_lock(_base_mutex);
             _num_events += other._num_events;
             _num_samples += other._num_samples;
-            _period_length += other.period_length();
+            _period_length += other._period_length_unlocked();
             if (other._start_tstamp.tv_sec < _start_tstamp.tv_sec) {
                 _start_tstamp.tv_sec = other._start_tstamp.tv_sec;
             }
@@ -217,9 +245,24 @@ public:
     }
 
     virtual void to_json(json &j) const = 0;
-    virtual void to_prometheus(std::stringstream &out, Metric::LabelMap add_labels = {}) const = 0;
+    virtual void to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels = {}) const = 0;
     virtual void to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start_ts, timespec &end_ts, Metric::LabelMap add_labels = {}) const = 0;
     virtual void update_topn_metrics(size_t topn_count, uint64_t percentile_threshold) = 0;
+};
+
+// Fixed-seed PRNG for the deep-sampling gate (SplitMix64, public domain). Seed only from a fixed
+// constant, never from std::random_device or hardware entropy: RDRAND-based seeding faults and
+// throws on some hardware, and cryptographic randomness isn't needed to decide which events get
+// sampled.
+struct splitmix64 {
+    uint64_t state{0x9e3779b97f4a7c15ULL};
+    uint64_t operator()()
+    {
+        uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
 };
 
 template <typename MetricsBucketClass>
@@ -242,7 +285,7 @@ private:
     /**
      * sampling
      */
-    jsf32 _rng;
+    splitmix64 _rng; // fixed-seeded; never seed from entropy (see note above)
     uint32_t _deep_sample_rate{100};
     size_t _topn_count{10};
     uint64_t _topn_percentile_threshold{0};
@@ -265,11 +308,6 @@ private:
     timespec _next_shift_tstamp;
 
     /**
-     * simple cache for json results
-     */
-    mutable std::unordered_map<unsigned int, std::pair<std::chrono::high_resolution_clock::time_point, json>> _mergeResultCache;
-
-    /**
      * manage the time window
      * @param stamp time stamp of the event
      */
@@ -283,6 +321,7 @@ private:
         _metric_buckets[0]->configure_groups(_groups);
         _metric_buckets[0]->set_start_tstamp(stamp);
         _metric_buckets[0]->update_topn_metrics(_topn_count, _topn_percentile_threshold);
+        on_new_bucket(*_metric_buckets[0]);
         if (_recorded_stream) {
             _metric_buckets[0]->set_recorded_stream();
         }
@@ -304,9 +343,40 @@ private:
         // expiring bucket will destruct here if it exists
     }
 
+    // Whether a window that starts at t comes after the one that starts at
+    // after. None comes before every window.
+    static bool _starts_after(const timespec &t, const std::optional<timespec> &after)
+    {
+        return !after || t.tv_sec > after->tv_sec || (t.tv_sec == after->tv_sec && t.tv_nsec > after->tv_nsec);
+    }
+
+    // The index of the newest closed bucket. A recorded stream that ended has
+    // closed its live bucket too, since no period shift will. The caller holds
+    // the bucket lock.
+    size_t _newest_closed() const
+    {
+        return _metric_buckets.front()->read_only() ? 0 : 1;
+    }
+
+    // Writes one bucket to scope. The caller holds the base and bucket locks.
+    void _bucket_opentelemetry(metrics::v1::ScopeMetrics &scope, const MetricsBucketClass *bucket, Metric::LabelMap add_labels) const
+    {
+        if (_groups && _groups->none()) {
+            return;
+        }
+        if (!_tap_name.empty() && add_labels.find("tap") == add_labels.end()) {
+            add_labels["tap"] = _tap_name;
+        }
+        auto start_ts = bucket->start_tstamp();
+        auto end_ts = bucket->end_tstamp();
+        if (!end_ts.tv_sec) {
+            timespec_get(&end_ts, TIME_UTC);
+        }
+        bucket->to_opentelemetry(scope, start_ts, end_ts, add_labels);
+    }
+
 public:
-    static const unsigned int PERIOD_SEC = 60;
-    static const unsigned int MERGE_CACHE_TTL_MS = 1000;
+    static const unsigned int PERIOD_SEC = METRICS_PERIOD_SEC;
 
 protected:
     /**
@@ -344,6 +414,14 @@ protected:
      * @param expiring_bucket pointer to bucket that is expiring, or nullptr if there was none (since shift may occur that does not expire a bucket)
      */
     virtual void on_period_shift([[maybe_unused]] timespec stamp, [[maybe_unused]] const MetricsBucketClass *maybe_expiring_bucket)
+    {
+    }
+
+    /**
+     * call back for the live bucket a period shift opens, made under the bucket lock before any event or export reaches
+     * it. The first bucket is made in the constructor, before a derived class exists, so this is not called for it.
+     */
+    virtual void on_new_bucket([[maybe_unused]] MetricsBucketClass &bucket)
     {
     }
 
@@ -485,7 +563,7 @@ public:
         if (period >= _num_periods) {
             std::stringstream err;
             err << "invalid metrics period, specify [0, " << _num_periods - 1 << "]";
-            throw PeriodException(err.str());
+            throw PeriodException(err.str(), PeriodException::Reason::OutOfRange, _num_periods - 1);
         }
         if (period >= _metric_buckets.size()) {
             std::stringstream err;
@@ -503,7 +581,7 @@ public:
         _metric_buckets.at(period)->to_json(j[key]);
     }
 
-    void window_single_prometheus(std::stringstream &out, uint64_t period = 0, Metric::LabelMap add_labels = {}) const
+    void window_single_prometheus(PrometheusSerializer &ser, uint64_t period = 0, Metric::LabelMap add_labels = {}) const
     {
         std::shared_lock rl(_base_mutex);
         std::shared_lock rbl(_bucket_mutex);
@@ -511,7 +589,7 @@ public:
         if (period >= _num_periods) {
             std::stringstream err;
             err << "invalid metrics period, specify [0, " << _num_periods - 1 << "]";
-            throw PeriodException(err.str());
+            throw PeriodException(err.str(), PeriodException::Reason::OutOfRange, _num_periods - 1);
         }
         if (period >= _metric_buckets.size()) {
             std::stringstream err;
@@ -527,7 +605,7 @@ public:
             add_labels["tap"] = _tap_name;
         }
 
-        _metric_buckets.at(period)->to_prometheus(out, add_labels);
+        _metric_buckets.at(period)->to_prometheus(ser, add_labels);
     }
 
     void window_single_opentelemetry(metrics::v1::ScopeMetrics &scope, uint64_t period = 0, Metric::LabelMap add_labels = {}) const
@@ -538,7 +616,7 @@ public:
         if (period >= _num_periods) {
             std::stringstream err;
             err << "invalid metrics period, specify [0, " << _num_periods - 1 << "]";
-            throw PeriodException(err.str());
+            throw PeriodException(err.str(), PeriodException::Reason::OutOfRange, _num_periods - 1);
         }
         if (period >= _metric_buckets.size()) {
             std::stringstream err;
@@ -546,20 +624,58 @@ public:
             throw PeriodException(err.str());
         }
 
-        if (_groups && _groups->none()) {
-            return;
-        }
+        _bucket_opentelemetry(scope, _metric_buckets.at(period).get(), add_labels);
+    }
 
-        if (!_tap_name.empty() && add_labels.find("tap") == add_labels.end()) {
-            add_labels["tap"] = _tap_name;
+    // Whether the live window has closed, which happens when a recorded stream
+    // ends.
+    bool live_window_closed() const
+    {
+        std::shared_lock rbl(_bucket_mutex);
+        return _metric_buckets.front()->read_only();
+    }
+
+    // The start of the oldest closed window that starts after `after`, or none
+    // while no such window is held.
+    std::optional<timespec> next_closed_window_start(const std::optional<timespec> &after) const
+    {
+        std::shared_lock rbl(_bucket_mutex);
+        auto newest = _newest_closed();
+        for (auto i = _metric_buckets.size(); i-- > newest;) {
+            auto start = _metric_buckets[i]->start_tstamp();
+            if (_starts_after(start, after)) {
+                return start;
+            }
         }
-        auto bucket = _metric_buckets.at(period).get();
-        auto start_ts = bucket->start_tstamp();
-        auto end_ts = bucket->end_tstamp();
-        if (!end_ts.tv_sec) {
-            timespec_get(&end_ts, TIME_UTC);
+        return std::nullopt;
+    }
+
+    // Exports every closed window that starts after last_start, oldest first,
+    // and records the newest one's start there; none means nothing was
+    // exported yet. A push that comes late, or a replay that closes windows
+    // faster than the exporter checks, then loses none of the windows still
+    // held. Checking and exporting under one lock keeps a window that closes in
+    // between from being sent twice or not at all. Returns whether any was.
+    bool window_closed_opentelemetry(metrics::v1::ScopeMetrics &scope, std::optional<timespec> &last_start, Metric::LabelMap add_labels = {}) const
+    {
+        std::shared_lock rl(_base_mutex);
+        std::shared_lock rbl(_bucket_mutex);
+        std::optional<timespec> newest;
+        auto newest_closed = _newest_closed();
+        for (auto i = _metric_buckets.size(); i-- > newest_closed;) {
+            auto bucket = _metric_buckets[i].get();
+            auto start_ts = bucket->start_tstamp();
+            if (!_starts_after(start_ts, last_start)) {
+                continue;
+            }
+            _bucket_opentelemetry(scope, bucket, add_labels);
+            newest = start_ts;
         }
-        bucket->to_opentelemetry(scope, start_ts, end_ts, add_labels);
+        if (!newest) {
+            return false;
+        }
+        last_start = newest;
+        return true;
     }
 
     void window_external_opentelemetry(metrics::v1::ScopeMetrics &scope, AbstractMetricsBucket *bucket, Metric::LabelMap add_labels = {}) const
@@ -577,13 +693,13 @@ public:
         sbucket->to_opentelemetry(scope, start_ts, end_ts, add_labels);
     }
 
-    void window_external_prometheus(std::stringstream &out, AbstractMetricsBucket *bucket, Metric::LabelMap add_labels = {}) const
+    void window_external_prometheus(PrometheusSerializer &ser, AbstractMetricsBucket *bucket, Metric::LabelMap add_labels = {}) const
     {
         if (_groups && _groups->none()) {
             return;
         }
         // static because caller guarantees only our own bucket type
-        static_cast<MetricsBucketClass *>(bucket)->to_prometheus(out, add_labels);
+        static_cast<MetricsBucketClass *>(bucket)->to_prometheus(ser, add_labels);
     }
 
     void window_external_json(json &j, const std::string &key, AbstractMetricsBucket *bucket) const
@@ -606,25 +722,14 @@ public:
         if (period <= 1 || period > _num_periods) {
             std::stringstream err;
             err << "invalid metrics period, specify [2, " << _num_periods << "]";
-            throw PeriodException(err.str());
+            throw PeriodException(err.str(), PeriodException::Reason::OutOfRange, _num_periods);
         }
 
         if (_groups && _groups->none()) {
             return;
         }
 
-        auto cached = _mergeResultCache.find(period);
-        if (cached != _mergeResultCache.end()) {
-            // cached results, make sure still valid
-            auto t_diff = std::chrono::high_resolution_clock::now() - cached->second.first;
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(t_diff).count() < MERGE_CACHE_TTL_MS) {
-                j = cached->second.second;
-            } else {
-                // expire
-                _mergeResultCache.erase(period);
-            }
-        }
-
+        // each read merges afresh: readers hold the locks only shared, so a read changes nothing the manager holds
         MetricsBucketClass merged;
         if (_recorded_stream) {
             merged.set_recorded_stream();
@@ -642,8 +747,6 @@ public:
         j[key]["period"]["length"] = merged.period_length();
 
         merged.to_json(j[key]);
-
-        _mergeResultCache[period] = std::make_pair(std::chrono::high_resolution_clock::now(), j);
     }
 
     std::unique_ptr<AbstractMetricsBucket> simple_merge(AbstractMetricsBucket *bucket, uint64_t period)
@@ -654,7 +757,7 @@ public:
         if (period >= _num_periods) {
             std::stringstream err;
             err << "invalid metrics period, specify [0, " << _num_periods - 1 << "]";
-            throw PeriodException(err.str());
+            throw PeriodException(err.str(), PeriodException::Reason::OutOfRange, _num_periods - 1);
         }
         if (period >= _metric_buckets.size()) {
             std::stringstream err;
@@ -673,6 +776,31 @@ public:
         return merged;
     }
 
+    // Like simple_merge, but of the closed window that starts at start, so a
+    // window that closes in the meantime does not change what is merged.
+    // Throws if that window is no longer held.
+    std::unique_ptr<AbstractMetricsBucket> closed_merge(AbstractMetricsBucket *bucket, timespec start)
+    {
+        std::shared_lock rl(_base_mutex);
+        std::shared_lock rbl(_bucket_mutex);
+
+        for (auto i = _newest_closed(); i < _metric_buckets.size(); ++i) {
+            auto held = _metric_buckets[i].get();
+            auto held_start = held->start_tstamp();
+            if (held_start.tv_sec != start.tv_sec || held_start.tv_nsec != start.tv_nsec) {
+                continue;
+            }
+            if (auto merged = dynamic_cast<MetricsBucketClass *>(bucket); merged) {
+                merged->merge(*held, Metric::Aggregate::SUM);
+                return nullptr;
+            }
+            auto merged = std::make_unique<MetricsBucketClass>();
+            merged->merge(*held);
+            return merged;
+        }
+        throw PeriodException("the closed window to merge is no longer held");
+    }
+
     std::unique_ptr<AbstractMetricsBucket> multiple_merge(AbstractMetricsBucket *bucket, uint64_t period)
     {
         std::shared_lock rl(_base_mutex);
@@ -681,7 +809,7 @@ public:
         if (period <= 1 || period > _num_periods) {
             std::stringstream err;
             err << "invalid metrics period, specify [2, " << _num_periods << "]";
-            throw PeriodException(err.str());
+            throw PeriodException(err.str(), PeriodException::Reason::OutOfRange, _num_periods);
         }
 
         auto merged = std::make_unique<MetricsBucketClass>();

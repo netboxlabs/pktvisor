@@ -1,10 +1,6 @@
 message(STATUS "Handler Module: Net Probe")
 
-set_directory_properties(PROPERTIES CORRADE_USE_PEDANTIC_FLAGS ON)
-
-corrade_add_static_plugin(VisorHandlerNetProbe
-        ${CMAKE_CURRENT_BINARY_DIR}
-        NetProbeHandler.conf
+add_library(VisorHandlerNetProbe STATIC
         NetProbeHandlerModulePlugin.cpp
         NetProbeStreamHandler.cpp
         )
@@ -19,6 +15,7 @@ target_link_libraries(VisorHandlerNetProbe
         PUBLIC
         Visor::Lib::Transaction
         Visor::Input::NetProbe
+        Visor::Lib::Dns
         )
 
 set(VISOR_STATIC_PLUGINS ${VISOR_STATIC_PLUGINS} Visor::Handler::NetProbe PARENT_SCOPE)

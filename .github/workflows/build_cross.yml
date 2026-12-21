@@ -3,6 +3,18 @@ name: Cross Compilation
 
 on:
   workflow_dispatch:
+  # build-release.yml calls this to build the release's Alpine images. It pushes
+  # them by digest only, and tags them in its publish job.
+  workflow_call:
+    inputs:
+      release:
+        description: "Build release binaries: drop the -develop suffix and do not tag any image"
+        type: boolean
+        default: false
+      publish:
+        description: "With release: push the Alpine images by digest for the caller to tag"
+        type: boolean
+        default: false
   pull_request:
     branches:
       - develop
@@ -21,28 +33,29 @@ jobs:
         include:
           - arch: x86_64
             conan_arch: x86_64
-            toolchain: http://musl.cc/x86_64-linux-musl-cross.tgz
+            toolchain: https://github.com/netboxlabs/pktvisor/releases/download/toolchains/x86_64-linux-musl-cross.tgz
             cc: x86_64-linux-musl-gcc
             cxx: x86_64-linux-musl-g++
             ldflags: "-static"
-          - arch: armv7lh # ARMv7 little-endian hard-float
-            conan_arch: armv7hf
-            toolchain: http://musl.cc/armv7l-linux-musleabihf-cross.tgz
-            cc: armv7l-linux-musleabihf-gcc
-            cxx: armv7l-linux-musleabihf-g++
+          # - arch: armv7lh # ARMv7 little-endian hard-float
+          #   conan_arch: armv7hf
+          #   toolchain: https://github.com/netboxlabs/pktvisor/releases/download/toolchains/armv7l-linux-musleabihf-cross.tgz
+          #   cc: armv7l-linux-musleabihf-gcc
+          #   cxx: armv7l-linux-musleabihf-g++
           - arch: aarch64
             conan_arch: armv8
-            toolchain: http://musl.cc/aarch64-linux-musl-cross.tgz
+            toolchain: https://github.com/netboxlabs/pktvisor/releases/download/toolchains/aarch64-linux-musl-cross.tgz
             cc: aarch64-linux-musl-gcc
             cxx: aarch64-linux-musl-g++
+            ldflags: "-static"
     env:
-      CC: gcc-10
-      CXX: g++-10
-      CONAN_USER_HOME: "${{github.workspace}}"
+      CC: gcc
+      CXX: g++
+ 
     steps:
       - name: Install sccache from cache
         id: cache-sccache
-        uses: actions/cache@v2
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: bin/sccache
           key: sccache-v0.2.15
@@ -57,7 +70,7 @@ jobs:
 
       - name: Install compiler toolchain from cache
         id: cache-toolchain
-        uses: actions/cache@v2
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: toolchain
           key: toolchain-test-${{matrix.toolchain}}
@@ -69,38 +82,10 @@ jobs:
           curl -L "${{matrix.toolchain}}" | tar -C toolchain -xz --strip-components=1
 
       - name: Install Conan
-        run: pip install --no-cache-dir 'conan==1.61.0' --force-reinstall
-
-      - name: Create Conan configuration
-        run: |
-          # init config
-          CONAN_V2_MODE=1 conan config init
-          conan config set general.revisions_enabled=1
-          # add custom compiler settings for libc
-          python3 -c 'import yaml; p = "${{env.CONAN_USER_HOME}}/.conan/settings.yml"; d = yaml.safe_load(open(p)); d["compiler"]["gcc"]["libc"] = ["None", "glibc", "musl"]; yaml.safe_dump(d, open(p, "w"))'
-
-      - name: Create Conan host profile
-        run: |
-          cat > "${{env.CONAN_USER_HOME}}/.conan/profiles/host" << "EOF"
-          [settings]
-          os=Linux
-          os_build=Linux
-          arch=${{matrix.conan_arch}}
-          arch_build=x86_64
-          compiler=gcc
-          compiler.version=11
-          compiler.libcxx=libstdc++11
-          compiler.libc=musl
-          build_type=Release
-          [build_requires]
-          [env]
-          CC=${{github.workspace}}/toolchain/bin/${{matrix.cc}}
-          CXX=${{github.workspace}}/toolchain/bin/${{matrix.cxx}}
-          LDFLAGS=${{matrix.ldflags}}
-          EOF
+        run: pip install --no-cache-dir conan --force-reinstall
 
       - name: Restore sccache
-        uses: actions/cache@v2
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/sccache
           key: sccache-${{matrix.arch}}-${{github.head_ref||github.event.ref}}-${{github.run_id}}
@@ -109,60 +94,107 @@ jobs:
             sccache-${{matrix.arch}}-${{github.base_ref||github.event.repository.default_branch}}-
 
       - name: Checkout sources
-        uses: actions/checkout@v3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: src
 
-      - name: Remove crashpad from conanfile
+      - name: Drop the develop suffix from a release build
+        if: inputs.release
+        working-directory: ${{github.workspace}}/src
         run: |
-          sed -i -e "s/crashpad.*//g" ${{github.workspace}}/src/conanfile.txt
+          sed -i 's/set(VISOR_PRERELEASE "-develop")/set(VISOR_PRERELEASE "")/' CMakeLists.txt
+          grep -q 'set(VISOR_PRERELEASE "")' CMakeLists.txt
+
+      - name: Create Conan configuration
+        working-directory: ${{github.workspace}}/src
+        run: |
+          mkdir build/
+          conan config list
+          python3 -c 'import yaml; p = "build/settings.yml"; d = yaml.safe_load(open(p)); d["compiler"]["gcc"]["libc"] = ["glibc", "musl"]; yaml.safe_dump(d, open(p, "w"))'
+          conan profile detect
+          echo "compiler.libc=glibc" >> $(conan profile path default)
+
+
+      - name: Create Conan host profile
+        working-directory: ${{github.workspace}}/src
+        run: |
+          cat > "$(conan config home)/profiles/host" << "EOF"
+          [settings]
+          os=Linux
+          arch=${{matrix.conan_arch}}
+          compiler=gcc
+          compiler.version=11
+          compiler.cppstd=17
+          compiler.libcxx=libstdc++11
+          compiler.libc=musl
+          build_type=Release
+          [buildenv]
+          CC=${{github.workspace}}/toolchain/bin/${{matrix.cc}}
+          CXX=${{github.workspace}}/toolchain/bin/${{matrix.cxx}}
+          LDFLAGS=${{matrix.ldflags}}
+          openssl/*:LDFLAGS=!
+          EOF
+          # OpenSSL gets no LDFLAGS: its Configure turns thread support off when
+          # LDFLAGS has -static, and pktvisor uses OpenSSL from several threads.
+          # Other packages keep -static, so configure test programs still run on
+          # the x86_64 runner, which has no musl loader. Keep the openssl line
+          # after the LDFLAGS line: the later line wins.
+
+      # Bump the key prefix whenever the host profile changes. The profile changes
+      # how packages are built but not their package_id, so a restored cache would
+      # keep the old builds.
+      - name: Setup Conan Cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{github.workspace}}/src/build/p/
+          key: conan-v2-${{ runner.os }}-${{matrix.arch}}-${{ hashFiles('**/conanfile.py') }}
+          restore-keys: conan-v2-${{ runner.os }}-${{matrix.arch}}-
 
       - name: Install dependencies
+        working-directory: ${{github.workspace}}/src
         run: |
-          mkdir build
-          cd build
-          conan install -pr:b default -pr:h host -g virtualenv --build=missing "${{github.workspace}}/src"
+          conan install . -pr:b=default -pr:h="host" --build=missing
 
       - name: Configure
+        working-directory: ${{github.workspace}}/src/build
         run: |
-          cd build
-          source environment.sh.env
           export CC CXX
           export LDFLAGS=-static
-          cmake "${{github.workspace}}/src" \
+          source Release/generators/conanbuild.sh
+          cmake .. \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=./cmake/conan_provider.cmake \
+            -DCONAN_HOST_PROFILE="host" \
+            -DCONAN_INSTALL_ARGS=--build=never \
             -DCRASHPAD_NOT_SUPPORTED=true \
             -DCMAKE_C_COMPILER_LAUNCHER="${{github.workspace}}/bin/sccache" -DCMAKE_CXX_COMPILER_LAUNCHER="${{github.workspace}}/bin/sccache" \
-            -DPKTVISOR_CONAN_INIT=OFF -DPKTVISOR_CONAN_BUILD="never" -DPKTVISOR_CONAN_BUILD_PROFILE="default" -DPKTVISOR_CONAN_HOST_PROFILE="host" \
-            -DProtobuf_PROTOC_EXECUTABLE=$(command -v protoc) \
-            -DCORRADE_RC_PROGRAM=$(command -v corrade-rc) \
             -DCMAKE_CXX_STANDARD_LIBRARIES=-latomic
 
       - name: Build
-        run: |
-          cd build
-          make -j4 VERBOSE=1
+        working-directory: ${{github.workspace}}/src/build
+        run: make -j4 VERBOSE=1
 
       - name: Print sccache stats
         run: |
           "${{github.workspace}}/bin/sccache" -s
 
       - name: Upload pktvisord
-        uses: actions/upload-artifact@v2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pktvisord-linux-${{matrix.arch}}-static
-          path: build/bin/pktvisord
+          path: ${{github.workspace}}/src/build/bin/pktvisord
           retention-days: 7
 
       - name: Upload pktvisor-reader
-        uses: actions/upload-artifact@v2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pktvisor-reader-linux-${{matrix.arch}}-static
-          path: build/bin/pktvisor-reader
+          path: ${{github.workspace}}/src/build/bin/pktvisor-reader
           retention-days: 7
 
   pkvisor-cli:
     name: pktvisor-cli
+    if: ${{ !inputs.release }}
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -173,11 +205,11 @@ jobs:
             arch: armv7lh
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Configure CMake to generate VERSION
         shell: bash
-        run: VERSION_ONLY=1 cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=Release
+        run: VERSION_ONLY=1 cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=Release -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=./cmake/conan_provider.cmake
         
       - name: Rename folder and copy version
         shell: bash
@@ -212,8 +244,150 @@ jobs:
           goarch: "arm64"
 
       - name: Upload pktvisor-cli
-        uses: actions/upload-artifact@v2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pktvisor-cli-${{matrix.os}}-${{matrix.arch}}
           path: pktvisor-cli
           retention-days: 7
+
+  package-alpine:
+    name: alpine-${{matrix.arch}}
+    needs: pkvisor
+    runs-on: ubuntu-latest
+    if: inputs.release || (github.event_name == 'push' && github.ref == 'refs/heads/develop')
+    # A develop push pushes its digests for merge-alpine. A release call pushes
+    # them only with publish, for build-release.yml to tag.
+    env:
+      PUSH: ${{ !inputs.release || inputs.publish }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            docker_platform: linux/amd64
+            goarch: amd64
+            file_arch: x86-64
+          - arch: aarch64
+            docker_platform: linux/arm64
+            goarch: arm64
+            file_arch: ARM aarch64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Drop the develop suffix from a release build
+        if: inputs.release
+        run: |
+          sed -i 's/set(VISOR_PRERELEASE "-develop")/set(VISOR_PRERELEASE "")/' CMakeLists.txt
+          grep -q 'set(VISOR_PRERELEASE "")' CMakeLists.txt
+
+      - name: Download pktvisord
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: pktvisord-linux-${{matrix.arch}}-static
+          path: ./
+
+      - name: Download pktvisor-reader
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: pktvisor-reader-linux-${{matrix.arch}}-static
+          path: ./
+
+      - name: Configure CMake to generate version.go
+        shell: bash
+        run: VERSION_ONLY=1 cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=Release -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=./cmake/conan_provider.cmake
+
+      - name: Stage pktvisor sources for go build
+        run: |
+          mv src pktvisor-src
+          cp -rpf golang/pkg/client/version.go .
+
+      - name: Build pktvisor-cli
+        uses: ./.github/actions/build-go
+        with:
+          context: "."
+          file: "./Dockerfile"
+          goos: "linux"
+          goarch: "${{matrix.goarch}}"
+
+      - name: Check the binaries are for ${{matrix.arch}}
+        env:
+          FILE_ARCH: ${{matrix.file_arch}}
+        run: |
+          for f in pktvisord pktvisor-reader pktvisor-cli; do
+            file -b "$f"
+            file -b "$f" | grep -q "$FILE_ARCH" || { echo "::error::$f is not a $FILE_ARCH binary"; exit 1; }
+          done
+
+      - name: Stage IANA CSV
+        run: cp pktvisor-src/tests/fixtures/pktvisor-port-service-names.csv ./custom-iana.csv
+
+      - name: Login to Docker Hub
+        if: env.PUSH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build + push pktvisor-alpine
+        id: docker_build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: .
+          file: ./docker/Dockerfile.alpine
+          platforms: ${{matrix.docker_platform}}
+          outputs: type=image,"name=netboxlabs/pktvisor",push-by-digest=true,name-canonical=true,push=${{ env.PUSH }}
+
+      - name: Export digest
+        if: env.PUSH == 'true'
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.docker_build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        if: env.PUSH == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: digests-alpine-${{matrix.arch}}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 7
+
+  merge-alpine:
+    needs: package-alpine
+    runs-on: ubuntu-latest
+    if: ${{ !inputs.release && github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: /tmp/digests
+          pattern: digests-alpine-*
+          merge-multiple: true
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Create manifest list and push
+        working-directory: /tmp/digests
+        run: |
+          docker buildx imagetools create \
+            -t netboxlabs/pktvisor:develop-alpine \
+            $(printf 'netboxlabs/pktvisor@sha256:%s ' *)
+
+      - name: Inspect image
+        run: docker buildx imagetools inspect netboxlabs/pktvisor:develop-alpine

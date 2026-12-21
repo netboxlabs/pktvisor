@@ -1,10 +1,6 @@
 message(STATUS "Handler Module: Pcap")
 
-set_directory_properties(PROPERTIES CORRADE_USE_PEDANTIC_FLAGS ON)
-
-corrade_add_static_plugin(VisorHandlerPcap
-        ${CMAKE_CURRENT_BINARY_DIR}
-        PcapHandler.conf
+add_library(VisorHandlerPcap STATIC
         PcapHandlerModulePlugin.cpp
         PcapStreamHandler.cpp)
 add_library(Visor::Handler::Pcap ALIAS VisorHandlerPcap)
@@ -27,9 +23,11 @@ add_executable(unit-tests-handler-pcap
         tests/test_pcap_layer.cpp
         tests/test_json_schema.cpp)
 
+find_package(nlohmann_json_schema_validator REQUIRED)
+
 target_link_libraries(unit-tests-handler-pcap
         PRIVATE
-        ${CONAN_LIBS_JSON-SCHEMA-VALIDATOR}
+        nlohmann_json_schema_validator
         Visor::Handler::Pcap
         Visor::Lib::Test)
 

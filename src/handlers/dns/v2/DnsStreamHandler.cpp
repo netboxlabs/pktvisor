@@ -3,10 +3,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "DnsStreamHandler.h"
-#include "DnstapInputStream.h"
+#include "PrometheusSerializer.h"
 #include "HandlerModulePlugin.h"
 #include "utils.h"
-#include <Corrade/Utility/Debug.h>
+#include <fmt/ranges.h>
 #ifdef __GNUC__
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
@@ -83,8 +83,14 @@ void DnsStreamHandler::start()
             }
         } else {
             for (const auto &rcode : rcodes) {
-                if (std::all_of(rcode.begin(), rcode.end(), ::isdigit)) {
-                    auto value = std::stoul(rcode);
+                // an empty value is looked up as a name, and refused as one
+                if (!rcode.empty() && std::all_of(rcode.begin(), rcode.end(), ::isdigit)) {
+                    unsigned long value{0};
+                    try {
+                        value = std::stoul(rcode);
+                    } catch (const std::out_of_range &) {
+                        throw ConfigException(fmt::format("DnsStreamHandler: only_rcode filter contained an invalid/unsupported rcode: {}", rcode));
+                    }
                     if (RCodeNames.find(value) == RCodeNames.end()) {
                         throw ConfigException(fmt::format("DnsStreamHandler: only_rcode filter contained an invalid/unsupported rcode: {}", value));
                     }
@@ -132,8 +138,14 @@ void DnsStreamHandler::start()
     if (config_exists("only_qtype")) {
         _f_enabled.set(Filters::OnlyQtype);
         for (const auto &qtype : config_get<StringList>("only_qtype")) {
-            if (std::all_of(qtype.begin(), qtype.end(), ::isdigit)) {
-                auto value = std::stoul(qtype);
+            // an empty value is looked up as a name, and refused as one
+            if (!qtype.empty() && std::all_of(qtype.begin(), qtype.end(), ::isdigit)) {
+                unsigned long value{0};
+                try {
+                    value = std::stoul(qtype);
+                } catch (const std::out_of_range &) {
+                    throw ConfigException(fmt::format("DnsStreamHandler: only_qtype filter contained an invalid/unsupported qtype: {}", qtype));
+                }
                 if (QTypeNames.find(value) == QTypeNames.end()) {
                     throw ConfigException(fmt::format("DnsStreamHandler: only_qtype filter contained an invalid/unsupported qtype: {}", value));
                 }
@@ -401,10 +413,14 @@ void DnsStreamHandler::tcp_message_ready_cb(int8_t side, const pcpp::TcpStreamDa
     pcpp::ProtocolType l3Type{iter->second.l3Type};
     auto port{iter->second.port};
     timespec stamp{0, 0};
-    // for tcp, endTime is updated by pcpp to represent the time stamp from the latest packet in the stream
-    TIMEVAL_TO_TIMESPEC(&tcpData.getConnectionData().endTime, &stamp);
+    auto latest = tcp_latest_packet_time(tcpData.getConnectionData());
+    TIMEVAL_TO_TIMESPEC(&latest, &stamp);
 
-    auto got_dns_message = [this, &conn = tcpData.getConnectionData(), port, dir, l3Type, flowKey, stamp](std::unique_ptr<uint8_t[]> data, size_t size) {
+    if (!iter->second.sessionData[side]) {
+        iter->second.direction[side] = dir;
+    }
+
+    auto got_dns_message = [this, &conn = tcpData.getConnectionData(), side, port, dir = iter->second.direction[side], l3Type, flowKey, stamp](std::unique_ptr<uint8_t[]> data, size_t size) {
         // this dummy packet prevents DnsLayer from owning and trying to free the data. it is otherwise unused by the DNS layer,
         // instead using the packet meta data we pass in
         pcpp::Packet dummy_packet;
@@ -416,12 +432,7 @@ void DnsStreamHandler::tcp_message_ready_cb(int8_t side, const pcpp::TcpStreamDa
             // signal for chained stream handlers, if we have any
             if (_event_proxy) {
                 dummy_packet.detachLayer(dnsLayer);
-                if (conn.srcIP.isIPv4()) {
-                    dummy_packet.addLayer(new pcpp::IPv4Layer(conn.srcIP.getIPv4(), conn.dstIP.getIPv4()), true);
-                } else {
-                    dummy_packet.addLayer(new pcpp::IPv6Layer(conn.srcIP.getIPv6(), conn.dstIP.getIPv6()), true);
-                }
-                dummy_packet.addLayer(new pcpp::TcpLayer(conn.srcPort, conn.dstPort), true);
+                add_tcp_side_layers(dummy_packet, conn, side);
                 dummy_packet.addLayer(dnsLayer, true);
                 static_cast<PcapInputEventProxy *>(_event_proxy.get())->tcp_reassembled_signal(dummy_packet, dir, l3Type, flowKey, stamp);
             }
@@ -431,6 +442,8 @@ void DnsStreamHandler::tcp_message_ready_cb(int8_t side, const pcpp::TcpStreamDa
 
     if (!iter->second.sessionData[side]) {
         iter->second.sessionData[side] = std::make_unique<DnsTcpSessionData>(got_dns_message);
+    } else {
+        iter->second.sessionData[side]->set_got_msg(got_dns_message);
     }
 
     iter->second.sessionData[side]->receive_tcp_data(tcpData.getData(), tcpData.getDataLength());
@@ -622,6 +635,9 @@ void DnsMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Metric:
     // static because caller guarantees only our own bucket type
     const auto &other = static_cast<const DnsMetricsBucket &>(o);
 
+    // the packet thread adds directions to the live bucket, which a merged window reads
+    std::shared_lock r_lock(other._mutex);
+
     // generate transaction directions if they do not exist
     for (auto &dns : other._dns) {
         dir_setup(dns.first);
@@ -632,7 +648,6 @@ void DnsMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Metric:
         group_enabled(group::DnsMetrics::Quantiles) ? _dns.at(dns.first).dnsRate.merge(dns.second.dnsRate, agg_operator) : void();
     }
 
-    std::shared_lock r_lock(other._mutex);
     std::unique_lock w_lock(_mutex);
 
     group_enabled(group::DnsMetrics::Counters) ? _filtered += other._filtered : void();
@@ -680,6 +695,8 @@ void DnsMetricsBucket::to_json(json &j) const
 {
 
     bool live_rates = !read_only() && !recorded_stream();
+    // the packet thread adds directions to the live bucket, which a live window reads
+    std::shared_lock r_lock(_mutex);
     for (auto &dns : _dns) {
         group_enabled(group::DnsMetrics::Quantiles) ? dns.second.dnsRate.to_json(j[_dir_str.at(dns.first)]) : void();
     }
@@ -691,8 +708,6 @@ void DnsMetricsBucket::to_json(json &j) const
         num_events->to_json(j);
         num_samples->to_json(j);
     }
-
-    std::shared_lock r_lock(_mutex);
 
     group_enabled(group::DnsMetrics::Counters) ? _filtered.to_json(j) : void();
 
@@ -757,53 +772,53 @@ void DnsMetricsBucket::to_json(json &j) const
     }
 }
 
-void DnsMetricsBucket::to_prometheus(std::stringstream &out, Metric::LabelMap add_labels) const
+void DnsMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels) const
 {
+    // the packet thread adds directions to the live bucket, which a live window reads
+    std::shared_lock r_lock(_mutex);
     for (auto &dns : _dns) {
         auto dir_labels = add_labels;
         dir_labels["direction"] = _dir_str.at(dns.first);
-        group_enabled(group::DnsMetrics::Quantiles) ? dns.second.dnsRate.to_prometheus(out, dir_labels) : void();
+        group_enabled(group::DnsMetrics::Quantiles) ? dns.second.dnsRate.to_prometheus(ser, dir_labels) : void();
     }
 
     {
         auto [num_events, num_samples, event_rate, event_lock] = event_data_locked(); // thread safe
 
-        event_rate->to_prometheus(out, add_labels);
-        num_events->to_prometheus(out, add_labels);
-        num_samples->to_prometheus(out, add_labels);
+        event_rate->to_prometheus(ser, add_labels);
+        num_events->to_prometheus(ser, add_labels);
+        num_samples->to_prometheus(ser, add_labels);
     }
 
-    std::shared_lock r_lock(_mutex);
-
-    group_enabled(group::DnsMetrics::Counters) ? _filtered.to_prometheus(out, add_labels) : void();
+    group_enabled(group::DnsMetrics::Counters) ? _filtered.to_prometheus(ser, add_labels) : void();
 
     for (auto &dns : _dns) {
         auto dir_labels = add_labels;
         dir_labels["direction"] = _dir_str.at(dns.first);
 
-        group_enabled(group::DnsMetrics::Counters) ? dns.second.counters.to_prometheus(out, dir_labels) : void();
-        group_enabled(group::DnsMetrics::Cardinality) ? dns.second.qnameCard.to_prometheus(out, dir_labels) : void();
-        group_enabled(group::DnsMetrics::TopPorts) ? dns.second.topUDPPort.to_prometheus(out, dir_labels, [](const uint16_t &val) { return std::to_string(val); }) : void();
+        group_enabled(group::DnsMetrics::Counters) ? dns.second.counters.to_prometheus(ser, dir_labels) : void();
+        group_enabled(group::DnsMetrics::Cardinality) ? dns.second.qnameCard.to_prometheus(ser, dir_labels) : void();
+        group_enabled(group::DnsMetrics::TopPorts) ? dns.second.topUDPPort.to_prometheus(ser, dir_labels, [](const uint16_t &val) { return std::to_string(val); }) : void();
 
         if (group_enabled(group::DnsMetrics::TopEcs)) {
-            dns.second.topGeoLocECS.to_prometheus(out, dir_labels, [](Metric::LabelMap &l, const std::string &key, const visor::geo::City &val) {
+            dns.second.topGeoLocECS.to_prometheus(ser, dir_labels, [](Metric::LabelMap &l, const std::string &key, const visor::geo::City &val) {
                 l[key] = val.location;
                 if (!val.latitude.empty() && !val.longitude.empty()) {
                     l["lat"] = val.latitude;
                     l["lon"] = val.longitude;
                 }
             });
-            dns.second.topASNECS.to_prometheus(out, dir_labels);
-            dns.second.topQueryECS.to_prometheus(out, dir_labels);
+            dns.second.topASNECS.to_prometheus(ser, dir_labels);
+            dns.second.topQueryECS.to_prometheus(ser, dir_labels);
         }
 
         if (group_enabled(group::DnsMetrics::TopRcodes)) {
-            dns.second.topNX.to_prometheus(out, dir_labels);
-            dns.second.topREFUSED.to_prometheus(out, dir_labels);
-            dns.second.topSRVFAIL.to_prometheus(out, dir_labels);
-            dns.second.topNODATA.to_prometheus(out, dir_labels);
-            dns.second.topNOERROR.to_prometheus(out, dir_labels);
-            dns.second.topRCode.to_prometheus(out, dir_labels, [](const uint16_t &val) {
+            dns.second.topNX.to_prometheus(ser, dir_labels);
+            dns.second.topREFUSED.to_prometheus(ser, dir_labels);
+            dns.second.topSRVFAIL.to_prometheus(ser, dir_labels);
+            dns.second.topNODATA.to_prometheus(ser, dir_labels);
+            dns.second.topNOERROR.to_prometheus(ser, dir_labels);
+            dns.second.topRCode.to_prometheus(ser, dir_labels, [](const uint16_t &val) {
                 if (RCodeNames.find(val) != RCodeNames.end()) {
                     return RCodeNames[val];
                 } else {
@@ -813,17 +828,17 @@ void DnsMetricsBucket::to_prometheus(std::stringstream &out, Metric::LabelMap ad
         }
 
         if (group_enabled(group::DnsMetrics::TopQnames)) {
-            dns.second.topQname2.to_prometheus(out, dir_labels);
-            dns.second.topQname3.to_prometheus(out, dir_labels);
+            dns.second.topQname2.to_prometheus(ser, dir_labels);
+            dns.second.topQname3.to_prometheus(ser, dir_labels);
         }
 
         if (group_enabled(group::DnsMetrics::TopSize)) {
-            dns.second.topSizedQnameResp.to_prometheus(out, dir_labels);
-            dns.second.dnsRatio.to_prometheus(out, dir_labels);
+            dns.second.topSizedQnameResp.to_prometheus(ser, dir_labels);
+            dns.second.dnsRatio.to_prometheus(ser, dir_labels);
         }
 
         if (group_enabled(group::DnsMetrics::TopQtypes)) {
-            dns.second.topQType.to_prometheus(out, dir_labels, [](const uint16_t &val) {
+            dns.second.topQType.to_prometheus(ser, dir_labels, [](const uint16_t &val) {
                 if (QTypeNames.find(val) != QTypeNames.end()) {
                     return QTypeNames[val];
                 } else {
@@ -833,15 +848,17 @@ void DnsMetricsBucket::to_prometheus(std::stringstream &out, Metric::LabelMap ad
         }
 
         if (group_enabled(group::DnsMetrics::XactTimes)) {
-            dns.second.dnsTimeUs.to_prometheus(out, dir_labels);
-            dns.second.dnsHistTimeUs.to_prometheus(out, dir_labels);
-            dns.second.topSlow.to_prometheus(out, dir_labels);
+            dns.second.dnsTimeUs.to_prometheus(ser, dir_labels);
+            dns.second.dnsHistTimeUs.to_prometheus(ser, dir_labels);
+            dns.second.topSlow.to_prometheus(ser, dir_labels);
         }
     }
 }
 
 void DnsMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start_ts, timespec &end_ts, Metric::LabelMap add_labels) const
 {
+    // the packet thread adds directions to the live bucket, which a live window reads
+    std::shared_lock r_lock(_mutex);
     for (auto &dns : _dns) {
         auto dir_labels = add_labels;
         dir_labels["direction"] = _dir_str.at(dns.first);
@@ -855,8 +872,6 @@ void DnsMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, timesp
         num_events->to_opentelemetry(scope, start_ts, end_ts, add_labels);
         num_samples->to_opentelemetry(scope, start_ts, end_ts, add_labels);
     }
-
-    std::shared_lock r_lock(_mutex);
 
     group_enabled(group::DnsMetrics::Counters) ? _filtered.to_opentelemetry(scope, start_ts, end_ts, add_labels) : void();
 
@@ -1114,7 +1129,7 @@ void DnsMetricsManager::process_dns_layer(DnsLayer &payload, PacketDirection dir
         auto xact = _pair_manager[xact_dir].xact_map->maybe_end_transaction(DnsXactID(flowkey, payload.getDnsHeader()->transactionID), stamp);
         live_bucket()->dir_setup(xact_dir);
         if (xact.first == Result::Valid && !xact.second.filtered) {
-            live_bucket()->new_dns_transaction(_deep_sampling_now, _pair_manager[xact_dir].per_90th, payload, xact_dir, xact.second, l3, static_cast<Protocol>(l4), port, suffix_size);
+            live_bucket()->new_dns_transaction(_deep_sampling_now, _pair_manager[xact_dir].per_90th, payload, xact_dir, xact.second, l3, pcpp_to_protocol(l4), port, suffix_size);
         } else if (xact.second.filtered) {
             // query was filtered out
             live_bucket()->process_filtered();

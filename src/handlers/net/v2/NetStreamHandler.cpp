@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "NetStreamHandler.h"
-#include "Corrade/Utility/Debug.h"
+#include "PrometheusSerializer.h"
 #include "HandlerModulePlugin.h"
 #include "utils.h"
 
@@ -104,19 +104,18 @@ void NetStreamHandler::start()
         // only connect to TCP reassembly data if it is in chaining mode
         if (_event_proxy) {
             _tcp_start_connection = _pcap_proxy->tcp_connection_start_signal.connect([this](const pcpp::ConnectionData &connectionData, PacketDirection dir) {
-                if (validate_tcp_data(connectionData, dir, connectionData.startTime)) {
+                if (validate_tcp_data(connectionData, 0, dir, connectionData.startTime)) {
                     static_cast<PcapInputEventProxy *>(_event_proxy.get())->tcp_connection_start_signal(connectionData, dir);
                 }
             });
             _tcp_message_connection = _pcap_proxy->tcp_message_ready_signal.connect([this](int8_t side, const pcpp::TcpStreamData &tcpData, PacketDirection dir) {
-                if (validate_tcp_data(tcpData.getConnectionData(), dir, tcpData.getTimeStamp())) {
+                if (validate_tcp_data(tcpData.getConnectionData(), side, dir, tcpData.getTimeStamp())) {
                     static_cast<PcapInputEventProxy *>(_event_proxy.get())->tcp_message_ready_signal(side, tcpData, dir);
                 }
             });
+            // not filtered: it carries no data, and a chained handler needs it to drop the connection
             _tcp_end_connection = _pcap_proxy->tcp_connection_end_signal.connect([this](const pcpp::ConnectionData &connectionData, pcpp::TcpReassembly::ConnectionEndReason reason) {
-                if (validate_tcp_data(connectionData, PacketDirection::unknown, connectionData.endTime)) {
-                    static_cast<PcapInputEventProxy *>(_event_proxy.get())->tcp_connection_end_signal(connectionData, reason);
-                }
+                static_cast<PcapInputEventProxy *>(_event_proxy.get())->tcp_connection_end_signal(connectionData, reason);
             });
         }
     } else if (_dnstap_proxy) {
@@ -195,15 +194,11 @@ void NetStreamHandler::set_end_tstamp(timespec stamp)
     }
 }
 
-bool NetStreamHandler::validate_tcp_data(const pcpp::ConnectionData &connectionData, PacketDirection dir, timeval timeInterval)
+bool NetStreamHandler::validate_tcp_data(const pcpp::ConnectionData &connectionData, int8_t side, PacketDirection dir, timeval timeInterval)
 {
+    // the filters read the address on the far side of the host, so the probe is built in the direction its side sends
     pcpp::Packet packet;
-    if (connectionData.srcIP.isIPv4()) {
-        packet.addLayer(new pcpp::IPv4Layer(connectionData.srcIP.getIPv4(), connectionData.dstIP.getIPv4()), true);
-    } else {
-        packet.addLayer(new pcpp::IPv6Layer(connectionData.srcIP.getIPv6(), connectionData.dstIP.getIPv6()), true);
-    }
-    packet.addLayer(new pcpp::TcpLayer(connectionData.srcPort, connectionData.dstPort), true);
+    add_tcp_side_layers(packet, connectionData, side);
 
     timespec stamp;
     TIMEVAL_TO_TIMESPEC(&timeInterval, &stamp);
@@ -288,6 +283,9 @@ void NetworkMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Met
     // static because caller guarantees only our own bucket type
     const auto &other = static_cast<const NetworkMetricsBucket &>(o);
 
+    // the packet thread adds directions to the live bucket, which a merged window reads
+    std::shared_lock r_lock(other._mutex);
+
     // generate transaction directions if they do not exist
     {
         std::unique_lock w_lock(_mutex);
@@ -306,7 +304,6 @@ void NetworkMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Met
         }
     }
 
-    std::shared_lock r_lock(other._mutex);
     std::unique_lock w_lock(_mutex);
 
     group_enabled(group::NetMetrics::Counters) ? _filtered += other._filtered : void();
@@ -330,60 +327,62 @@ void NetworkMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Met
     }
 }
 
-void NetworkMetricsBucket::to_prometheus(std::stringstream &out, Metric::LabelMap add_labels) const
+void NetworkMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels) const
 {
 
+    // the packet thread adds directions to the live bucket, which a live window reads
+    std::shared_lock r_lock(_mutex);
     if (group_enabled(group::NetMetrics::Quantiles)) {
         for (auto &net : _net) {
             auto dir_labels = add_labels;
             dir_labels["direction"] = _dir_str.at(net.first);
-            net.second.rate.to_prometheus(out, dir_labels);
-            net.second.throughput.to_prometheus(out, dir_labels);
+            net.second.rate.to_prometheus(ser, dir_labels);
+            net.second.throughput.to_prometheus(ser, dir_labels);
         }
     }
 
     {
         auto [num_events, num_samples, event_rate, event_lock] = event_data_locked(); // thread safe
 
-        event_rate->to_prometheus(out, add_labels);
-        num_events->to_prometheus(out, add_labels);
-        num_samples->to_prometheus(out, add_labels);
+        event_rate->to_prometheus(ser, add_labels);
+        num_events->to_prometheus(ser, add_labels);
+        num_samples->to_prometheus(ser, add_labels);
     }
 
-    std::shared_lock r_lock(_mutex);
-
-    group_enabled(group::NetMetrics::Counters) ? _filtered.to_prometheus(out, add_labels) : void();
+    group_enabled(group::NetMetrics::Counters) ? _filtered.to_prometheus(ser, add_labels) : void();
 
     for (auto &net : _net) {
         auto dir_labels = add_labels;
         dir_labels["direction"] = _dir_str.at(net.first);
 
-        group_enabled(group::NetMetrics::Counters) ? net.second.counters.to_prometheus(out, dir_labels) : void();
+        group_enabled(group::NetMetrics::Counters) ? net.second.counters.to_prometheus(ser, dir_labels) : void();
 
-        group_enabled(group::NetMetrics::Cardinality) ? net.second.ipCard.to_prometheus(out, dir_labels) : void();
+        group_enabled(group::NetMetrics::Cardinality) ? net.second.ipCard.to_prometheus(ser, dir_labels) : void();
 
         if (group_enabled(group::NetMetrics::TopIps)) {
-            net.second.topIPv4.to_prometheus(out, dir_labels, [](const uint32_t &val) { return pcpp::IPv4Address(val).toString(); });
-            net.second.topIPv6.to_prometheus(out, dir_labels);
+            net.second.topIPv4.to_prometheus(ser, dir_labels, [](const uint32_t &val) { return pcpp::IPv4Address(val).toString(); });
+            net.second.topIPv6.to_prometheus(ser, dir_labels);
         }
 
         if (group_enabled(group::NetMetrics::TopGeo)) {
-            net.second.topGeoLoc.to_prometheus(out, dir_labels, [](Metric::LabelMap &l, const std::string &key, const visor::geo::City &val) {
+            net.second.topGeoLoc.to_prometheus(ser, dir_labels, [](Metric::LabelMap &l, const std::string &key, const visor::geo::City &val) {
                 l[key] = val.location;
                 if (!val.latitude.empty() && !val.longitude.empty()) {
                     l["lat"] = val.latitude;
                     l["lon"] = val.longitude;
                 }
             });
-            net.second.topASN.to_prometheus(out, dir_labels);
+            net.second.topASN.to_prometheus(ser, dir_labels);
         }
 
-        group_enabled(group::NetMetrics::Quantiles) ? net.second.payload_size.to_prometheus(out, dir_labels) : void();
+        group_enabled(group::NetMetrics::Quantiles) ? net.second.payload_size.to_prometheus(ser, dir_labels) : void();
     }
 }
 
 void NetworkMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start_ts, timespec &end_ts, Metric::LabelMap add_labels) const
 {
+    // the packet thread adds directions to the live bucket, which a live window reads
+    std::shared_lock r_lock(_mutex);
     if (group_enabled(group::NetMetrics::Quantiles)) {
         for (auto &net : _net) {
             auto dir_labels = add_labels;
@@ -400,8 +399,6 @@ void NetworkMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, ti
         num_events->to_opentelemetry(scope, start_ts, end_ts, add_labels);
         num_samples->to_opentelemetry(scope, start_ts, end_ts, add_labels);
     }
-
-    std::shared_lock r_lock(_mutex);
 
     group_enabled(group::NetMetrics::Counters) ? _filtered.to_opentelemetry(scope, start_ts, end_ts, add_labels) : void();
 
@@ -438,6 +435,8 @@ void NetworkMetricsBucket::to_json(json &j) const
 
     // do rates first, which handle their own locking
     bool live_rates = !read_only() && !recorded_stream();
+    // the packet thread adds directions to the live bucket, which a live window reads
+    std::shared_lock r_lock(_mutex);
     if (group_enabled(group::NetMetrics::Quantiles)) {
         for (auto &net : _net) {
             net.second.rate.to_json(j[_dir_str.at(net.first)], live_rates);
@@ -452,8 +451,6 @@ void NetworkMetricsBucket::to_json(json &j) const
         num_events->to_json(j);
         num_samples->to_json(j);
     }
-
-    std::shared_lock r_lock(_mutex);
 
     group_enabled(group::NetMetrics::Counters) ? _filtered.to_json(j) : void();
 
@@ -694,21 +691,21 @@ void NetworkMetricsBucket::process_net_layer(NetworkPacket &packet)
 
     data.payload_size.update(packet.payload_size);
 
-    if (packet.l3 == pcpp::IPv4 && packet.ipv4_src.isValid()) {
+    if (packet.l3 == pcpp::IPv4 && packet.ipv4_src != pcpp::IPv4Address::Zero) {
         group_enabled(group::NetMetrics::Cardinality) ? data.ipCard.update(packet.ipv4_src.toInt()) : void();
         group_enabled(group::NetMetrics::TopIps) ? data.topIPv4.update(packet.ipv4_src.toInt()) : void();
         _process_geo_metrics(data, packet.ipv4_src);
-    } else if (packet.l3 == pcpp::IPv6 && packet.ipv6_src.isValid()) {
+    } else if (packet.l3 == pcpp::IPv6 && packet.ipv6_src != pcpp::IPv6Address::Zero) {
         group_enabled(group::NetMetrics::Cardinality) ? data.ipCard.update(reinterpret_cast<const void *>(packet.ipv6_src.toBytes()), 16) : void();
         group_enabled(group::NetMetrics::TopIps) ? data.topIPv6.update(packet.ipv6_src.toString()) : void();
         _process_geo_metrics(data, packet.ipv6_src);
     }
 
-    if (packet.l3 == pcpp::IPv4 && packet.ipv4_dst.isValid()) {
+    if (packet.l3 == pcpp::IPv4 && packet.ipv4_dst != pcpp::IPv4Address::Zero) {
         group_enabled(group::NetMetrics::Cardinality) ? data.ipCard.update(packet.ipv4_dst.toInt()) : void();
         group_enabled(group::NetMetrics::TopIps) ? data.topIPv4.update(packet.ipv4_dst.toInt()) : void();
         _process_geo_metrics(data, packet.ipv4_dst);
-    } else if (packet.l3 == pcpp::IPv6 && packet.ipv6_dst.isValid()) {
+    } else if (packet.l3 == pcpp::IPv6 && packet.ipv6_dst != pcpp::IPv6Address::Zero) {
         group_enabled(group::NetMetrics::Cardinality) ? data.ipCard.update(reinterpret_cast<const void *>(packet.ipv6_dst.toBytes()), 16) : void();
         group_enabled(group::NetMetrics::TopIps) ? data.topIPv6.update(packet.ipv6_dst.toString()) : void();
         _process_geo_metrics(data, packet.ipv6_dst);

@@ -3,15 +3,21 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #pragma once
+#include "CallbackGuard.h"
+#include "MetricLabels.h"
+#include "PrometheusSerializer.h"
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <timer.hpp>
 #ifdef __GNUC__
 #pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#pragma GCC diagnostic ignored "-Woverflow"
 #pragma GCC diagnostic ignored "-Wold-style-cast"
 #pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #pragma clang diagnostic ignored "-Wrange-loop-analysis"
+#pragma GCC diagnostic ignored "-Wzero-as-null-pointer-constant"
 #endif
 #include <cpc_sketch.hpp>
 #include <frequent_items_sketch.hpp>
@@ -20,11 +26,14 @@
 #ifdef __GNUC__
 #pragma GCC diagnostic pop
 #endif
+#include <array>
 #include <chrono>
 #include <math.h>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <shared_mutex>
+#include <type_traits>
 #include <vector>
 
 #define HIST_MIN_EXP -9
@@ -55,21 +64,56 @@ static inline uint64_t timespec_to_uint64(timespec &stamp)
     return stamp.tv_sec * 1000000000ULL + stamp.tv_nsec;
 }
 
+template <typename DataPoint>
+inline void add_label_attributes(DataPoint *data_point, const LabelMap &labels)
+{
+    for (const auto &label : labels) {
+        auto attribute = data_point->add_attributes();
+        attribute->set_key(label.first);
+        attribute->mutable_value()->set_string_value(utf8_label_value(label.second));
+    }
+}
+
+// Single source of truth for the SLA quantiles pktvisor reports, in the order
+// get_quantiles() produces them. Each emit path (JSON, Prometheus, OpenTelemetry)
+// derives its label/rank from this table, so values and labels can never desync.
+struct QuantileSpec {
+    double rank;            // normalized rank, used to query the sketch and for OTEL
+    const char *json_key;   // to_json field name, e.g. "p50"
+    const char *prom_label; // Prometheus/summary "quantile" label, e.g. "0.5"
+};
+static constexpr std::array<QuantileSpec, 4> QUANTILES{{
+    {0.50, "p50", "0.5"},
+    {0.90, "p90", "0.9"},
+    {0.95, "p95", "0.95"},
+    {0.99, "p99", "0.99"},
+}};
+
+// The first read of a kll sketch after an update or a merge into it sorts its newest values in place and
+// builds a sorted view of them, even in a const read (get_quantile, get_PMF, get_CDF). Readers that hold a
+// bucket's lock shared can run at once, so Histogram and Quantile hold their _read_mutex for each such
+// read, and a merge holds the other metric's _read_mutex while it reads that metric. get_quantiles takes
+// no lock: its caller holds the metric's _read_mutex, or has the metric to itself.
+template <typename T>
+static inline std::vector<T> get_quantiles(const datasketches::kll_sketch<T> &quantile)
+{
+    std::vector<T> quantiles;
+    quantiles.reserve(QUANTILES.size());
+    for (const auto &q : QUANTILES) {
+        quantiles.push_back(quantile.get_quantile(q.rank));
+    }
+    return quantiles;
+}
+
 class Metric
 {
 public:
-    typedef std::map<std::string, std::string> LabelMap;
+    typedef visor::LabelMap LabelMap;
 
     enum class Aggregate {
         DEFAULT,
         SUM
     };
-
-private:
-    /**
-     * static labels which will be applied to all metrics
-     */
-    static LabelMap _static_labels;
 
 protected:
     std::vector<std::string> _name;
@@ -112,17 +156,21 @@ public:
 
     static void add_static_label(const std::string &label, const std::string &value)
     {
-        _static_labels.emplace(label, value);
+        prometheus_static_labels_mutable().emplace(label, value);
+    }
+
+    static void reset_static_labels()
+    {
+        prometheus_static_labels_mutable().clear();
     }
 
     void name_json_assign(json &j, const json &val) const;
     void name_json_assign(json &j, std::initializer_list<std::string> add_names, const json &val) const;
 
     [[nodiscard]] std::string base_name_snake() const;
-    [[nodiscard]] std::string name_snake(std::initializer_list<std::string> add_names = {}, LabelMap add_labels = {}) const;
 
     virtual void to_json(json &j) const = 0;
-    virtual void to_prometheus(std::stringstream &out, LabelMap add_labels = {}) const = 0;
+    virtual void to_prometheus(PrometheusSerializer &ser, LabelMap add_labels = {}) const = 0;
     virtual void to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start, timespec &end, LabelMap add_labels = {}) const = 0;
 };
 
@@ -168,14 +216,16 @@ public:
 
     // Metric
     void to_json(json &j) const override;
-    void to_prometheus(std::stringstream &out, Metric::LabelMap add_labels = {}) const override;
+    void to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels = {}) const override;
     void to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start, timespec &end, LabelMap add_labels = {}) const override;
 };
 
 /**
  * A Histogram metric class which knows how to render its output into buckets
  *
- * NOTE: intentionally _not_ thread safe; it should be protected by a mutex
+ * NOTE: updates and merges into it are _not_ thread safe; they should hold a mutex exclusively.
+ * Reads of its sketch, and merges that read it, may run at once: each holds _read_mutex. get_n, get_min
+ * and get_max read nothing that a read changes.
  */
 template <typename T>
 class Histogram final : public Metric
@@ -194,6 +244,7 @@ class Histogram final : public Metric
         return {boundaries, std::distance(boundaries.begin(), itr)};
     }
     datasketches::kll_sketch<T> _sketch;
+    mutable std::mutex _read_mutex;
 
 public:
     Histogram(std::string schema_key, std::initializer_list<std::string> names, std::string desc)
@@ -213,6 +264,7 @@ public:
 
     void merge(const Histogram &other)
     {
+        std::lock_guard lock(other._read_mutex);
         _sketch.merge(other._sketch);
     }
 
@@ -234,6 +286,7 @@ public:
     // Metric
     void to_json(json &j) const override
     {
+        std::lock_guard lock(_read_mutex);
         if (_sketch.is_empty()) {
             return;
         }
@@ -252,8 +305,9 @@ public:
         name_json_assign(j, {"buckets", "+Inf"}, histogram[bins.size()] * _sketch.get_n());
     }
 
-    void to_prometheus(std::stringstream &out, Metric::LabelMap add_labels = {}) const override
+    void to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels = {}) const override
     {
+        std::lock_guard lock(_read_mutex);
         if (_sketch.is_empty()) {
             return;
         }
@@ -266,21 +320,21 @@ public:
             }
         }
         auto histogram = _sketch.get_CDF(bins.data(), bins.size());
-        out << "# HELP " << base_name_snake() << ' ' << _desc << std::endl;
-        out << "# TYPE " << base_name_snake() << " histogram" << std::endl;
+        const auto base = base_name_snake();
         for (std::size_t i = 0; i < bins.size(); ++i) {
             LabelMap le(add_labels);
             le["le"] = std::to_string(bins[i]);
-            out << name_snake({"bucket"}, le) << ' ' << histogram[i] * _sketch.get_n() << std::endl;
+            ser.write(base, PrometheusSerializer::Type::Histogram, _desc, {"bucket"}, le, histogram[i] * _sketch.get_n());
         }
         LabelMap le(add_labels);
         le["le"] = "+Inf";
-        out << name_snake({"bucket"}, le) << ' ' << histogram[bins.size()] * _sketch.get_n() << std::endl;
-        out << name_snake({"count"}, add_labels) << ' ' << _sketch.get_n() << std::endl;
+        ser.write(base, PrometheusSerializer::Type::Histogram, _desc, {"bucket"}, le, histogram[bins.size()] * _sketch.get_n());
+        ser.write(base, PrometheusSerializer::Type::Histogram, _desc, {"count"}, add_labels, _sketch.get_n());
     }
 
     void to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start, timespec &end, LabelMap add_labels = {}) const override
     {
+        std::lock_guard lock(_read_mutex);
         if (_sketch.is_empty()) {
             return;
         }
@@ -309,24 +363,23 @@ public:
         }
         hist_data_point->set_count(_sketch.get_n());
 
-        for (const auto &label : add_labels) {
-            auto attribute = hist_data_point->add_attributes();
-            attribute->set_key(label.first);
-            attribute->mutable_value()->set_string_value(label.second);
-        }
+        add_label_attributes(hist_data_point, add_labels);
     }
 };
 
 /**
  * A Quantile metric class which knows how to render its output into p50, p90, p95, p99
  *
- * NOTE: intentionally _not_ thread safe; it should be protected by a mutex
+ * NOTE: updates and merges into it are _not_ thread safe; they should hold a mutex exclusively.
+ * Reads of its sketch, and merges that read it, may run at once: each holds _read_mutex. get_n, get_min
+ * and get_max read nothing that a read changes.
  */
 template <typename T>
 class Quantile final : public Metric
 {
     datasketches::kll_sketch<T> _quantile;
     std::vector<T> _quantiles_sum;
+    mutable std::mutex _read_mutex;
 
 public:
     Quantile(std::string schema_key, std::initializer_list<std::string> names, std::string desc)
@@ -346,16 +399,16 @@ public:
 
     void merge(const Quantile &other, Aggregate agg_operator)
     {
+        std::lock_guard lock(other._read_mutex);
         if (agg_operator == Aggregate::SUM && !_quantile.is_empty()) {
             if (other._quantile.is_empty()) {
                 return;
             }
-            const double fractions[4]{0.50, 0.90, 0.95, 0.99};
-            auto other_quantiles = other._quantile.get_quantiles(fractions, 4);
+            auto other_quantiles = get_quantiles(other._quantile);
             if (_quantiles_sum.empty()) {
-                _quantiles_sum = _quantile.get_quantiles(fractions, 4);
+                _quantiles_sum = get_quantiles(_quantile);
             }
-            for (uint8_t i = 0; i < 4; i++) {
+            for (size_t i = 0; i < QUANTILES.size(); i++) {
                 _quantiles_sum[i] += other_quantiles[i];
             }
         } else {
@@ -370,6 +423,7 @@ public:
 
     auto get_quantile(double p) const
     {
+        std::lock_guard lock(_read_mutex);
         return _quantile.get_quantile(p);
     }
 
@@ -386,71 +440,61 @@ public:
     // Metric
     void to_json(json &j) const override
     {
+        std::lock_guard lock(_read_mutex);
         if (_quantile.is_empty()) {
             return;
         }
 
         std::vector<T> quantiles;
         if (_quantiles_sum.empty()) {
-            const double fractions[4]{0.50, 0.90, 0.95, 0.99};
-            quantiles = _quantile.get_quantiles(fractions, 4);
+            quantiles = get_quantiles(_quantile);
         } else {
             quantiles = _quantiles_sum;
         }
 
         if (quantiles.size()) {
-            name_json_assign(j, {"p50"}, quantiles[0]);
-            name_json_assign(j, {"p90"}, quantiles[1]);
-            name_json_assign(j, {"p95"}, quantiles[2]);
-            name_json_assign(j, {"p99"}, quantiles[3]);
+            for (size_t i = 0; i < QUANTILES.size(); i++) {
+                name_json_assign(j, {QUANTILES[i].json_key}, quantiles[i]);
+            }
         }
     }
 
-    void to_prometheus(std::stringstream &out, Metric::LabelMap add_labels = {}) const override
+    void to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels = {}) const override
     {
+        std::lock_guard lock(_read_mutex);
         if (_quantile.is_empty()) {
             return;
         }
 
         std::vector<T> quantiles;
         if (_quantiles_sum.empty()) {
-            const double fractions[4]{0.50, 0.90, 0.95, 0.99};
-            quantiles = _quantile.get_quantiles(fractions, 4);
+            quantiles = get_quantiles(_quantile);
         } else {
             quantiles = _quantiles_sum;
         }
 
-        LabelMap l5(add_labels);
-        l5["quantile"] = "0.5";
-        LabelMap l9(add_labels);
-        l9["quantile"] = "0.9";
-        LabelMap l95(add_labels);
-        l95["quantile"] = "0.95";
-        LabelMap l99(add_labels);
-        l99["quantile"] = "0.99";
-
         if (quantiles.size()) {
-            out << "# HELP " << base_name_snake() << ' ' << _desc << std::endl;
-            out << "# TYPE " << base_name_snake() << " summary" << std::endl;
-            out << name_snake({}, l5) << ' ' << quantiles[0] << std::endl;
-            out << name_snake({}, l9) << ' ' << quantiles[1] << std::endl;
-            out << name_snake({}, l95) << ' ' << quantiles[2] << std::endl;
-            out << name_snake({}, l99) << ' ' << quantiles[3] << std::endl;
-            out << name_snake({"sum"}, add_labels) << ' ' << _quantile.get_max_item() << std::endl;
-            out << name_snake({"count"}, add_labels) << ' ' << _quantile.get_n() << std::endl;
+            const auto base = base_name_snake();
+            for (size_t i = 0; i < QUANTILES.size(); i++) {
+                LabelMap l(add_labels);
+                l["quantile"] = QUANTILES[i].prom_label;
+                ser.write(base, PrometheusSerializer::Type::Summary, _desc, {}, l, quantiles[i]);
+            }
+            ser.write(base, PrometheusSerializer::Type::Summary, _desc, {"sum"}, add_labels, _quantile.get_max_item());
+            ser.write(base, PrometheusSerializer::Type::Summary, _desc, {"count"}, add_labels, _quantile.get_n());
         }
     }
 
     void to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start, timespec &end, LabelMap add_labels = {}) const override
     {
+        std::lock_guard lock(_read_mutex);
         if (_quantile.is_empty()) {
             return;
         }
 
         std::vector<T> quantiles;
-        const double fractions[4]{0.50, 0.90, 0.95, 0.99};
         if (_quantiles_sum.empty()) {
-            quantiles = _quantile.get_quantiles(fractions, 4);
+            quantiles = get_quantiles(_quantile);
         } else {
             quantiles = _quantiles_sum;
         }
@@ -461,16 +505,12 @@ public:
         auto summary_data_point = metric->mutable_summary()->add_data_points();
         summary_data_point->set_start_time_unix_nano(timespec_to_uint64(start));
         summary_data_point->set_time_unix_nano(timespec_to_uint64(end));
-        for (auto it = quantiles.begin(); it != quantiles.end(); ++it) {
+        for (size_t i = 0; i < QUANTILES.size(); i++) {
             auto quantile = summary_data_point->add_quantile_values();
-            quantile->set_quantile(fractions[it - quantiles.begin()]);
-            quantile->set_value(*it);
+            quantile->set_quantile(QUANTILES[i].rank);
+            quantile->set_value(quantiles[i]);
         }
-        for (const auto &label : add_labels) {
-            auto attribute = summary_data_point->add_attributes();
-            attribute->set_key(label.first);
-            attribute->mutable_value()->set_string_value(label.second);
-        }
+        add_label_attributes(summary_data_point, add_labels);
     }
 };
 
@@ -519,11 +559,7 @@ private:
         data_point->set_as_int(value);
         data_point->set_start_time_unix_nano(start);
         data_point->set_time_unix_nano(end);
-        for (const auto &label : l) {
-            auto attribute = data_point->add_attributes();
-            attribute->set_key(label.first);
-            attribute->mutable_value()->set_string_value(label.second);
-        }
+        add_label_attributes(data_point, l);
     }
 
 public:
@@ -605,7 +641,7 @@ public:
         name_json_assign(j, section);
     }
 
-    void to_prometheus(std::stringstream &out, Metric::LabelMap add_labels, std::function<std::string(const T &)> formatter) const
+    void to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels, std::function<std::string(const T &)> formatter) const
     {
         auto items = _fi.get_frequent_items(datasketches::frequent_items_error_type::NO_FALSE_NEGATIVES);
         if (!std::min(_top_count, items.size())) {
@@ -613,32 +649,32 @@ public:
         }
         LabelMap l(add_labels);
         auto threshold = _get_threshold(items);
-        out << "# HELP " << base_name_snake() << ' ' << _desc << std::endl;
-        out << "# TYPE " << base_name_snake() << " gauge" << std::endl;
+        const auto base = base_name_snake();
         for (uint64_t i = 0; i < std::min(_top_count, items.size()); i++) {
             if (items[i].get_estimate() >= threshold) {
                 l[_item_key] = formatter(items[i].get_item());
-                out << name_snake({}, l) << ' ' << items[i].get_estimate() << std::endl;
+                ser.write(base, PrometheusSerializer::Type::Gauge, _desc, {}, l, items[i].get_estimate());
             } else {
                 break;
             }
         }
     }
 
-    void to_prometheus(std::stringstream &out, Metric::LabelMap add_labels, std::function<void(LabelMap &, const std::string &, const T &)> formatter) const
+    void to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels, std::function<void(LabelMap &, const std::string &, const T &)> formatter) const
     {
         auto items = _fi.get_frequent_items(datasketches::frequent_items_error_type::NO_FALSE_NEGATIVES);
         if (!std::min(_top_count, items.size())) {
             return;
         }
-        LabelMap l(add_labels);
         auto threshold = _get_threshold(items);
-        out << "# HELP " << base_name_snake() << ' ' << _desc << std::endl;
-        out << "# TYPE " << base_name_snake() << " gauge" << std::endl;
+        const auto base = base_name_snake();
         for (uint64_t i = 0; i < std::min(_top_count, items.size()); i++) {
             if (items[i].get_estimate() >= threshold) {
+                // Fresh label map per item: the formatter may set keys conditionally (e.g. geo
+                // lat/lon only when present), so a reused map would leak a prior item's keys.
+                LabelMap l(add_labels);
                 formatter(l, _item_key, items[i].get_item());
-                out << name_snake({}, l) << ' ' << items[i].get_estimate() << std::endl;
+                ser.write(base, PrometheusSerializer::Type::Gauge, _desc, {}, l, items[i].get_estimate());
             } else {
                 break;
             }
@@ -653,7 +689,11 @@ public:
         auto threshold = _get_threshold(items);
         for (uint64_t i = 0; i < std::min(_top_count, items.size()); i++) {
             if (items[i].get_estimate() >= threshold) {
-                section[i]["name"] = items[i].get_item();
+                if constexpr (std::is_same_v<T, std::string>) {
+                    section[i]["name"] = utf8_label_value(items[i].get_item());
+                } else {
+                    section[i]["name"] = items[i].get_item();
+                }
                 section[i]["estimate"] = items[i].get_estimate();
             } else {
                 break;
@@ -662,7 +702,7 @@ public:
         name_json_assign(j, section);
     }
 
-    void to_prometheus(std::stringstream &out, Metric::LabelMap add_labels = {}) const override
+    void to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels = {}) const override
     {
         auto items = _fi.get_frequent_items(datasketches::frequent_items_error_type::NO_FALSE_NEGATIVES);
         if (!std::min(_top_count, items.size())) {
@@ -670,14 +710,13 @@ public:
         }
         LabelMap l(add_labels);
         auto threshold = _get_threshold(items);
-        out << "# HELP " << base_name_snake() << ' ' << _desc << std::endl;
-        out << "# TYPE " << base_name_snake() << " gauge" << std::endl;
+        const auto base = base_name_snake();
         for (uint64_t i = 0; i < std::min(_top_count, items.size()); i++) {
             if (items[i].get_estimate() >= threshold) {
                 std::stringstream name_text;
                 name_text << items[i].get_item();
                 l[_item_key] = name_text.str();
-                out << name_snake({}, l) << ' ' << items[i].get_estimate() << std::endl;
+                ser.write(base, PrometheusSerializer::Type::Gauge, _desc, {}, l, items[i].get_estimate());
             } else {
                 break;
             }
@@ -798,7 +837,7 @@ public:
 
     // Metric
     void to_json(json &j) const override;
-    void to_prometheus(std::stringstream &out, Metric::LabelMap add_labels = {}) const override;
+    void to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels = {}) const override;
     void to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start, timespec &end, LabelMap add_labels = {}) const override;
 };
 
@@ -816,18 +855,20 @@ class Rate final : public Metric
     Quantile<int_fast32_t> _quantile;
 
     std::shared_ptr<timer::interval_handle> _timer_handle;
+    // the tick uses this rate, so cancel() waits for one in progress
+    CallbackGuard _tick_guard;
 
     void _start_timer()
     {
         // all rates use a single static timer object which holds its own thread
         // the tick argument determines the granularity of job running and canceling
         static timer timer_thread{100ms};
-        _timer_handle = timer_thread.set_interval(1s, [this] {
+        _timer_handle = timer_thread.set_interval(1s, _tick_guard.wrap([this] {
             _rate.store(_counter.exchange(0));
             // lock mutex for write
             std::unique_lock lock(_sketch_mutex);
             _quantile.update(_rate);
-        });
+        }));
     }
 
 public:
@@ -852,6 +893,7 @@ public:
     void cancel()
     {
         _timer_handle->cancel();
+        _tick_guard.cancel();
         std::unique_lock w_lock(_sketch_mutex);
         _rate.store(0, std::memory_order_relaxed);
         _counter.store(0, std::memory_order_relaxed);
@@ -899,7 +941,7 @@ public:
     // Metric
     void to_json(json &j) const override;
 
-    void to_prometheus(std::stringstream &out, Metric::LabelMap add_labels = {}) const override;
+    void to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels = {}) const override;
     void to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start, timespec &end, LabelMap add_labels = {}) const override;
 };
 }

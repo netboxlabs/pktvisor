@@ -1,11 +1,17 @@
-cmake_minimum_required(VERSION 3.13)
+cmake_minimum_required(VERSION 3.24)
+
+# Must be set before project() so cmake/conan_provider.cmake (loaded via
+# CMAKE_PROJECT_TOP_LEVEL_INCLUDES) sees the correct standard and does not
+# fall back to MSVC's default of C++14 when generating the Conan profile.
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 #######################################################
 # VERSION
 #######################################################
 
 # this is the source of truth for semver version
-project(visor VERSION 4.5.0)
+project(visor VERSION 5.0.0)
 
 # for main line release, this is empty
 # for development release, this is "-develop"
@@ -52,48 +58,33 @@ list(APPEND CMAKE_PREFIX_PATH ${CMAKE_BINARY_DIR})
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17 ")
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-#set(CMAKE_VERBOSE_MAKEFILE ON)
 if(NOT MSVC)
     add_compile_options(-Wall -pedantic -W -Wextra -Wno-unknown-pragmas)
 endif()
 
-# Conan setup
-
-include(conan)
-conan_cmake_autodetect(CONAN_SETTINGS)
-message(STATUS "Detected conan settings: ${CONAN_SETTINGS}")
-
-set(PKTVISOR_CONAN_INIT ON CACHE BOOL "Create new Conan environment for the build.")
-set(PKTVISOR_CONAN_BUILD "missing" CACHE STRING "Specify conan packages to build from source. Values are separated by semicolon.")
-set(PKTVISOR_CONAN_BUILD_PROFILE "" CACHE STRING "Profile for the build environment.")
-set(PKTVISOR_CONAN_HOST_PROFILE "" CACHE STRING "Profile for the host environment.")
-
-if(PKTVISOR_CONAN_INIT)
-    message(STATUS "Using new Conan environment")
-    set(ENV{CONAN_USER_HOME} ${CMAKE_BINARY_DIR}/conan_home)
-    set(ENV{CONAN_REVISIONS_ENABLED} 1)
-endif()
-
 if(WIN32)
     set(CUSTOM_CMAKE_OPTIONS docopt.cpp:boost_regex=True)
+    # NOMINMAX prevents windows.h from defining min/max as macros, which would
+    # otherwise break std::numeric_limits<>::min()/max() and any header declaring
+    # min()/max() members. Corrade's headers used to set this for us; with Corrade
+    # gone we must set it ourselves. WIN32_LEAN_AND_MEAN trims windows.h.
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 
-conan_cmake_install(
-        PATH_OR_REFERENCE ${PROJECT_SOURCE_DIR}
-        BUILD ${PKTVISOR_CONAN_BUILD}
-        PROFILE_BUILD ${PKTVISOR_CONAN_BUILD_PROFILE}
-        PROFILE_HOST ${PKTVISOR_CONAN_HOST_PROFILE}
-        GENERATOR cmake
-        SETTINGS ${CONAN_SETTINGS}
-        OPTIONS ${CUSTOM_CMAKE_OPTIONS}
-        INSTALL_FOLDER ${CMAKE_BINARY_DIR})
+# Trigger conan install once via a benign find_package so the toolchain file is generated.
+find_package(spdlog REQUIRED)
 
-include(${CMAKE_BINARY_DIR}/conanbuildinfo.cmake)
-conan_basic_setup()
+# After the first find_package() triggers conan install, load conan_toolchain.cmake to set
+# CMAKE_PROGRAM_PATH so that tool_requires (e.g. protoc) are preferred over system versions.
+# include_guard() in conan_toolchain.cmake makes this safe when -DCMAKE_TOOLCHAIN_FILE is also used.
+get_property(_conan_generators GLOBAL PROPERTY CONAN_GENERATORS_FOLDER)
+if(_conan_generators AND EXISTS "${_conan_generators}/conan_toolchain.cmake")
+    include("${_conan_generators}/conan_toolchain.cmake")
+    unset(PROTOC_PROGRAM CACHE)
+endif()
+unset(_conan_generators)
 
-find_package(Corrade REQUIRED PluginManager)
 include(sanitizer)
 if(CODE_COVERAGE)
     include(CodeCoverage)
@@ -101,7 +92,20 @@ if(CODE_COVERAGE)
     setup_target_for_coverage_lcov(
             NAME coverage
             EXECUTABLE ctest
-            EXCLUDE "3rd/*" "cmd/*" "libs/*" "${PROJECT_BINARY_DIR}/*")
+            # lcov 2 rejects some of GCC 15's gcov records for libstdc++ headers, which the report excludes anyway
+            LCOV_ARGS --ignore-errors unused,inconsistent
+            EXCLUDE
+                "3rd/*"
+                "cmd/*"
+                # PcapPlusPlus's DNS layer, adapted. The other libraries in libs/ are pktvisor's own.
+                "libs/visor_dns/*"
+                # Tests and their helpers
+                "libs/visor_test/*"
+                "*/tests/*"
+                "*/test_*.cpp"
+                "${PROJECT_BINARY_DIR}/*"
+                "/usr/*"
+                "*/c++/*")
 endif()
 
 set(VISOR_STATIC_PLUGINS)
@@ -109,6 +113,13 @@ set(VISOR_STATIC_PLUGINS)
 enable_testing()
 
 message(STATUS "Building pktvisor version ${CMAKE_PROJECT_VERSION_MAJOR}.${CMAKE_PROJECT_VERSION_MINOR}.${CMAKE_PROJECT_VERSION_PATCH}${VISOR_PRERELEASE}")
+
+# opentelemetry-cpp generates its proto headers with dllexport_decl=OPENTELEMETRY_PROTO_API and the
+# Conan recipe does not propagate the macro to consumers. The recipe builds opentelemetry_proto as a
+# static library on every platform (the shared option is removed on Windows), so the macro must
+# expand to nothing; declaring dllimport against a static .lib leaves every proto symbol unresolved.
+add_compile_definitions(OPENTELEMETRY_PROTO_API=)
+
 add_subdirectory(3rd)
 add_subdirectory(libs)
 add_subdirectory(src)

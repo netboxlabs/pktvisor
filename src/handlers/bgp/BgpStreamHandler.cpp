@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "BgpStreamHandler.h"
+#include "PrometheusSerializer.h"
 #include <pcapplusplus/TimespecTimeval.h>
 
 namespace visor::handler::bgp {
@@ -91,22 +92,32 @@ void BgpStreamHandler::tcp_message_ready_cb(int8_t side, const pcpp::TcpStreamDa
 
     pcpp::ProtocolType l3Type{iter->second.l3Type};
     timespec stamp{0, 0};
-    // for tcp, endTime is updated by pcpp to represent the time stamp from the latest packet in the stream
-    TIMEVAL_TO_TIMESPEC(&tcpData.getConnectionData().endTime, &stamp);
+    auto latest = tcp_latest_packet_time(tcpData.getConnectionData());
+    TIMEVAL_TO_TIMESPEC(&latest, &stamp);
 
-    auto got_bgp_message = [this, dir, l3Type, flowKey, stamp](std::unique_ptr<uint8_t[]> data, size_t size) {
+    if (!iter->second.sessionData[side]) {
+        iter->second.direction[side] = dir;
+    }
+
+    auto got_bgp_message = [this, dir = iter->second.direction[side], l3Type, flowKey, stamp](std::unique_ptr<uint8_t[]> data, size_t size) {
         // this dummy packet prevents BgpLayer from owning and trying to free the data. it is otherwise unused by the BGP layer,
         // instead using the packet meta data we pass in
         pcpp::Packet dummy_packet;
-        auto bgpLayer = pcpp::BgpLayer::parseBgpLayer(data.get(), size, nullptr, &dummy_packet);
-        if (!_filtering(bgpLayer, dir, l3Type, pcpp::TCP, stamp)) {
-            _metrics->process_bgp_layer(bgpLayer, dir, l3Type, pcpp::TCP, flowKey, stamp);
+        std::unique_ptr<pcpp::BgpLayer> bgpLayer{pcpp::BgpLayer::parseBgpLayer(data.get(), size, nullptr, &dummy_packet)};
+        if (!bgpLayer) {
+            // a message type, or an UPDATE, that PcapPlusPlus cannot parse: not counted
+            return;
+        }
+        if (!_filtering(bgpLayer.get(), dir, l3Type, pcpp::TCP, stamp)) {
+            _metrics->process_bgp_layer(bgpLayer.get(), dir, l3Type, pcpp::TCP, flowKey, stamp);
         }
         // data is freed upon return
     };
 
     if (!iter->second.sessionData[side]) {
         iter->second.sessionData[side] = std::make_unique<BgpTcpSessionData>(got_bgp_message);
+    } else {
+        iter->second.sessionData[side]->set_got_msg(got_bgp_message);
     }
 
     iter->second.sessionData[side]->receive_tcp_data(tcpData.getData(), tcpData.getDataLength());
@@ -140,9 +151,56 @@ void BgpTcpSessionData::receive_tcp_data(const uint8_t *data, size_t len)
         return;
     }
 
-    auto bgp_data = std::make_unique<uint8_t[]>(len);
-    std::memcpy(bgp_data.get(), data, len);
-    _got_msg(std::move(bgp_data), len);
+    _buffer.append(reinterpret_cast<const char *>(data), len);
+
+    static const std::string marker(MARKER_SIZE, '\xff');
+    size_t pos{0};
+    while (_buffer.size() - pos >= HEADER_SIZE) {
+        if (_buffer.compare(pos, MARKER_SIZE, marker) != 0) {
+            // not a message start, as when a capture joins a session mid-message: skip ahead to the next marker
+            _synced = false;
+            auto next = _buffer.find(marker, pos + 1);
+            if (next == std::string::npos) {
+                // keep what may be the start of a marker
+                pos = _buffer.size() - (MARKER_SIZE - 1);
+                break;
+            }
+            pos = next;
+            continue;
+        }
+
+        if (!_synced && static_cast<unsigned char>(_buffer[pos + MARKER_SIZE]) == 0xff) {
+            // Out of sync, more ones after a marker are taken as a longer run of ones that ends with the marker. A first
+            // message of 65280 bytes or more, a size only extended messages reach, is lost or misread as a short one.
+            auto run_end = _buffer.find_first_not_of('\xff', pos + MARKER_SIZE);
+            if (run_end == std::string::npos) {
+                pos = _buffer.size() - MARKER_SIZE;
+                break;
+            }
+            pos = run_end - MARKER_SIZE;
+            continue;
+        }
+
+        // the length is in network byte order
+        size_t size = static_cast<unsigned char>(_buffer[pos + MARKER_SIZE]) << 8 | static_cast<unsigned char>(_buffer[pos + MARKER_SIZE + 1]);
+        if (size < HEADER_SIZE) {
+            // not a message: look for the next marker
+            _synced = false;
+            ++pos;
+            continue;
+        }
+        if (_buffer.size() - pos < size) {
+            // the rest of the message is in a later segment
+            break;
+        }
+
+        auto bgp_data = std::make_unique<uint8_t[]>(size);
+        std::memcpy(bgp_data.get(), _buffer.data() + pos, size);
+        pos += size;
+        _synced = true;
+        _got_msg(std::move(bgp_data), size);
+    }
+    _buffer.erase(0, pos);
 }
 
 void BgpMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Metric::Aggregate agg_operator)
@@ -165,28 +223,28 @@ void BgpMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, Metric:
     _counters.filtered += other._counters.filtered;
 }
 
-void BgpMetricsBucket::to_prometheus(std::stringstream &out, Metric::LabelMap add_labels) const
+void BgpMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels) const
 {
 
-    _rate_total.to_prometheus(out, add_labels);
+    _rate_total.to_prometheus(ser, add_labels);
 
     {
         auto [num_events, num_samples, event_rate, event_lock] = event_data_locked(); // thread safe
 
-        event_rate->to_prometheus(out, add_labels);
-        num_events->to_prometheus(out, add_labels);
-        num_samples->to_prometheus(out, add_labels);
+        event_rate->to_prometheus(ser, add_labels);
+        num_events->to_prometheus(ser, add_labels);
+        num_samples->to_prometheus(ser, add_labels);
     }
 
     std::shared_lock r_lock(_mutex);
 
-    _counters.OPEN.to_prometheus(out, add_labels);
-    _counters.UPDATE.to_prometheus(out, add_labels);
-    _counters.NOTIFICATION.to_prometheus(out, add_labels);
-    _counters.KEEPALIVE.to_prometheus(out, add_labels);
-    _counters.ROUTEREFRESH.to_prometheus(out, add_labels);
-    _counters.total.to_prometheus(out, add_labels);
-    _counters.filtered.to_prometheus(out, add_labels);
+    _counters.OPEN.to_prometheus(ser, add_labels);
+    _counters.UPDATE.to_prometheus(ser, add_labels);
+    _counters.NOTIFICATION.to_prometheus(ser, add_labels);
+    _counters.KEEPALIVE.to_prometheus(ser, add_labels);
+    _counters.ROUTEREFRESH.to_prometheus(ser, add_labels);
+    _counters.total.to_prometheus(ser, add_labels);
+    _counters.filtered.to_prometheus(ser, add_labels);
 }
 
 void BgpMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start_ts, timespec &end_ts, Metric::LabelMap add_labels) const

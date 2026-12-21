@@ -15,15 +15,16 @@ namespace visor {
 class InputStream;
 class Policy;
 
-class TapException : public std::runtime_error
+// a tap that pktvisord refuses as written: an invalid_argument, which the admin API answers 422
+class TapException : public std::invalid_argument
 {
 public:
     TapException(const char *msg)
-        : std::runtime_error(msg)
+        : std::invalid_argument(msg)
     {
     }
     TapException(const std::string &msg)
-        : std::runtime_error(msg)
+        : std::invalid_argument(msg)
     {
     }
 };
@@ -59,6 +60,10 @@ public:
         j["input_type"] = _input_plugin->plugin();
         j["interface"] = _input_plugin->pluginInterface();
         config_json(j["config"]);
+        // The tap config is a raw echo of operator config and may hold input-type-specific
+        // secrets (e.g. netprobe auth headers/proxy/body). Let the input plugin redact them
+        // before this JSON reaches the admin API (GET /api/v1/taps, Policy::info_json).
+        _input_plugin->redact_config_json(j["config"]);
         _tags->config_json(j["tags"]);
     }
 
@@ -83,8 +88,10 @@ public:
     {
     }
 
-    std::vector<Tap *> load_from_str(const std::string &str);
-    std::vector<Tap *> load(const YAML::Node &tap_yaml, bool strict = true, bool single = false);
+    // info, if given, gets the info_json of each tap loaded, rendered before it is registered: from then on, a removal
+    // can free the taps returned
+    std::vector<Tap *> load_from_str(const std::string &str, json *info = nullptr);
+    std::vector<Tap *> load(const YAML::Node &tap_yaml, bool strict = true, bool single = false, json *info = nullptr);
     std::vector<std::string> get_input_taps_name(const YAML::Node &input_node);
 };
 

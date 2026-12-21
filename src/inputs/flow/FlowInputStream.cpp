@@ -27,6 +27,19 @@
 
 namespace visor::input::flow {
 
+std::string unmapped_ip(const std::string &ip)
+{
+    static const uint8_t v4_mapped_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    uint8_t addr6[16];
+    char addr4[INET_ADDRSTRLEN];
+    if (uv_inet_pton(AF_INET6, ip.c_str(), addr6) == 0
+        && std::memcmp(addr6, v4_mapped_prefix, sizeof(v4_mapped_prefix)) == 0
+        && uv_inet_ntop(AF_INET, addr6 + sizeof(v4_mapped_prefix), addr4, sizeof(addr4)) == 0) {
+        return addr4;
+    }
+    return ip;
+}
+
 FlowInputStream::FlowInputStream(const std::string &name)
     : visor::InputStream(name)
     , _flow_type(Type::SFLOW)
@@ -52,7 +65,7 @@ void FlowInputStream::start()
         } else if (flow_type == "netflow" || flow_type == "ipfix") {
             _flow_type = Type::NETFLOW;
         } else {
-            throw FlowException(fmt::format("invalid flow_type \"{}\". Supported types: \"sflow\", \"netflow\" and \"ipfix\"", flow_type));
+            throw ConfigException(fmt::format("invalid flow_type \"{}\". Supported types: \"sflow\", \"netflow\" and \"ipfix\"", flow_type));
         }
     } else {
         _logger->warn("flow_type not specified, using sflow");
@@ -66,7 +79,7 @@ void FlowInputStream::start()
     } else if (config_exists("port") && config_exists("bind")) {
         _create_frame_stream_udp_socket();
     } else {
-        throw FlowException("flow config must specify port and bind");
+        throw ConfigException("flow config must specify port and bind");
     }
 
     _running = true;
@@ -96,6 +109,8 @@ void FlowInputStream::_read_from_pcap_file()
                         static_cast<FlowInputEventProxy *>(proxy.get())->sflow_cb(sample, rawPacket.getRawDataLen());
                     }
                 } catch (const std::exception &e) {
+                    // counted as the UDP listener counts it
+                    ++_error_count;
                     _logger->error(e.what());
                 }
             }
@@ -106,18 +121,26 @@ void FlowInputStream::_read_from_pcap_file()
                 NFSample sample;
                 sample.raw_sample = udpLayer->getLayerPayload();
                 sample.raw_sample_len = udpLayer->getLayerPayloadSize();
+                // Extract the exporter's address and port before parsing
+                // (not just for the callback below) -- process_netflow_packet
+                // uses them (plus this stream's own listener_id) as part of
+                // the template-map key, so two different exporters replayed
+                // from the same pcap -- or through the same listener as
+                // another configured tap -- can't collide.
+                if (auto IP4layer = netflow_pkt.getLayerOfType<pcpp::IPv4Layer>(); IP4layer) {
+                    sample.exporter_ip = IP4layer->getSrcIPv4Address().toString();
+                } else if (auto IP6layer = netflow_pkt.getLayerOfType<pcpp::IPv6Layer>(); IP6layer) {
+                    sample.exporter_ip = IP6layer->getSrcIPv6Address().toString();
+                }
+                sample.listener_id = _name;
+                sample.exporter_port = udpLayer->getSrcPort();
                 if (process_netflow_packet(&sample)) {
-                    std::string src_ip;
-                    if (auto IP4layer = netflow_pkt.getLayerOfType<pcpp::IPv4Layer>(); IP4layer) {
-                        src_ip = IP4layer->getSrcIPv4Address().toString();
-                    } else if (auto IP6layer = netflow_pkt.getLayerOfType<pcpp::IPv6Layer>(); IP6layer) {
-                        src_ip = IP6layer->getSrcIPv6Address().toString();
-                    }
                     std::shared_lock lock(_input_mutex);
                     for (auto &proxy : _event_proxies) {
-                        static_cast<FlowInputEventProxy *>(proxy.get())->netflow_cb(src_ip, sample, rawPacket.getRawDataLen());
+                        static_cast<FlowInputEventProxy *>(proxy.get())->netflow_cb(sample.exporter_ip, sample, rawPacket.getRawDataLen());
                     }
                 } else {
+                    ++_error_count;
                     _logger->error("invalid netflow or ipfix packet");
                 }
             }
@@ -132,6 +155,16 @@ void FlowInputStream::_create_frame_stream_udp_socket()
 {
     auto bind = config_get<std::string>("bind");
     auto port = config_get<uint64_t>("port");
+    // port 0 would bind an ephemeral port no exporter sends to
+    if (port == 0 || port > 65535) {
+        throw ConfigException(fmt::format("flow port {} is out of range 1-65535", port));
+    }
+    // built here rather than by uvw's bind(ip, port), which cuts an IPv6 address down to a 16-byte sockaddr
+    sockaddr_storage bind_addr{};
+    if (uv_ip4_addr(bind.c_str(), static_cast<int>(port), reinterpret_cast<sockaddr_in *>(&bind_addr)) != 0
+        && uv_ip6_addr(bind.c_str(), static_cast<int>(port), reinterpret_cast<sockaddr_in6 *>(&bind_addr)) != 0) {
+        throw ConfigException(fmt::format("flow bind \"{}\" is not an IPv4 or IPv6 address", bind));
+    }
     // main io loop, run in its own thread
     _io_loop = uvw::loop::create();
     if (!_io_loop) {
@@ -143,12 +176,15 @@ void FlowInputStream::_create_frame_stream_udp_socket()
         throw FlowException("unable to initialize AsyncHandle");
     }
     _async_h->on<uvw::async_event>([this](const auto &, auto &handle) {
+        // Stop and close the handles, then stop the loop so uv_run() returns.
+        // Do NOT close the loop here: uv_loop_close() while uv_run() is still on
+        // the stack frees structures that uv__io_poll keeps using, crashing with
+        // SIGSEGV/SIGBUS. The loop is closed in the io thread after run() returns.
         _timer->stop();
         _timer->close();
         _udp_server_h->stop();
         _udp_server_h->close();
         _io_loop->stop();
-        _io_loop->close();
         handle.close();
     });
     _async_h->on<uvw::error_event>([this](const auto &err, auto &handle) {
@@ -180,9 +216,9 @@ void FlowInputStream::_create_frame_stream_udp_socket()
         throw FlowException("unable to initialize server pipe_handle");
     }
 
+    // only reached from the loop thread, where a throw would terminate the process
     _udp_server_h->on<uvw::error_event>([this](const auto &err, auto &) {
         _logger->error("[{}] socket error: {}", _name, err.what());
-        throw FlowException(err.what());
     });
 
     // listen_event happens on client connection
@@ -191,10 +227,18 @@ void FlowInputStream::_create_frame_stream_udp_socket()
             SFSample sample;
             sample.rawSample = reinterpret_cast<uint8_t *>(event.data.get());
             sample.rawSampleLen = event.length;
-            sample.sourceIP.type = SFLADDRESSTYPE_IP_V4;
-            struct sockaddr_in peer4;
-            inet_pton(AF_INET, event.sender.ip.c_str(), &(peer4.sin_addr));
-            std::memcpy(&sample.sourceIP.address.ip_v4.addr, &peer4.sin_addr, 4);
+            // the sender by its own family: an IPv6 bind receives from IPv6 peers
+            sample.sourceIP = SFLAddress{};
+            auto sender = unmapped_ip(event.sender.ip);
+            in_addr peer4{};
+            in6_addr peer6{};
+            if (inet_pton(AF_INET, sender.c_str(), &peer4) == 1) {
+                sample.sourceIP.type = SFLADDRESSTYPE_IP_V4;
+                std::memcpy(&sample.sourceIP.address.ip_v4.addr, &peer4, 4);
+            } else if (inet_pton(AF_INET6, sender.c_str(), &peer6) == 1) {
+                sample.sourceIP.type = SFLADDRESSTYPE_IP_V6;
+                std::memcpy(&sample.sourceIP.address.ip_v6.addr, &peer6, 16);
+            }
             try {
                 read_sflow_datagram(&sample);
                 std::shared_lock lock(_input_mutex);
@@ -210,10 +254,20 @@ void FlowInputStream::_create_frame_stream_udp_socket()
             NFSample sample;
             sample.raw_sample = reinterpret_cast<uint8_t *>(event.data.get());
             sample.raw_sample_len = event.length;
+            // See the equivalent note in the pcap-file path above: fold in
+            // this stream's own identity and the exporter's UDP source port,
+            // in addition to its address, so two independently configured
+            // taps in the same process (or two exporters behind the same
+            // NAT'd address) can't collide in the process-global template
+            // maps.
+            auto sender = unmapped_ip(event.sender.ip);
+            sample.exporter_ip = sender;
+            sample.listener_id = _name;
+            sample.exporter_port = static_cast<uint16_t>(event.sender.port);
             if (process_netflow_packet(&sample)) {
                 std::shared_lock lock(_input_mutex);
                 for (auto &proxy : _event_proxies) {
-                    static_cast<FlowInputEventProxy *>(proxy.get())->netflow_cb(event.sender.ip, sample, event.length);
+                    static_cast<FlowInputEventProxy *>(proxy.get())->netflow_cb(sender, sample, event.length);
                 }
             } else {
                 ++_error_count;
@@ -222,15 +276,45 @@ void FlowInputStream::_create_frame_stream_udp_socket()
     }
 
     _logger->info("[{}] binding flow UDP server on {}:{}", _name, bind, port);
-    _udp_server_h->bind(bind, port);
-    _udp_server_h->recv();
+    // uvw returns these errors rather than emitting them. A port another listener holds must fail the start:
+    // otherwise recv() starts on a socket that never got the port, and the input runs without receiving anything
+    if (auto rc = _udp_server_h->bind(reinterpret_cast<const sockaddr &>(bind_addr)); rc < 0) {
+        _close_unstarted_loop();
+        auto error = fmt::format("unable to bind flow UDP server on {}:{}: {}", bind, port, uv_strerror(rc));
+        if (rc == UV_EADDRINUSE) {
+            throw AddressInUseException(error);
+        }
+        throw FlowException(error);
+    }
+    if (auto rc = _udp_server_h->recv(); rc < 0) {
+        _close_unstarted_loop();
+        throw FlowException(fmt::format("unable to receive on flow UDP server {}:{}: {}", bind, port, uv_strerror(rc)));
+    }
 
     // spawn the loop
     _io_thread = std::make_unique<std::thread>([this] {
         _timer->start(uvw::timer_handle::time{1000}, uvw::timer_handle::time{HEARTBEAT_INTERVAL * 1000});
         thread::change_self_name(schema_key(), name());
         _io_loop->run();
+        // run() has returned and every handle is closed; safe to close the loop.
+        _io_loop->close();
     });
+}
+
+void FlowInputStream::_close_unstarted_loop()
+{
+    // the loop never ran: close its handles, let one pass of the loop finish the closes, then close the loop
+    _timer->close();
+    _udp_server_h->close();
+    _async_h->close();
+    _io_loop->run(uvw::loop::run_mode::NOWAIT);
+    if (auto rc = _io_loop->close(); rc != 0) {
+        _logger->warn("[{}] unable to close io loop: {}", _name, uv_strerror(rc));
+    }
+    _udp_server_h.reset();
+    _timer.reset();
+    _async_h.reset();
+    _io_loop.reset();
 }
 
 void FlowInputStream::stop()

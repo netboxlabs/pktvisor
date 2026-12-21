@@ -19,7 +19,16 @@
 #ifdef __GNUC__
 #pragma GCC diagnostic pop
 #endif
+#include <openssl/opensslconf.h>
 #include <spdlog/spdlog.h>
+
+// The admin API, the OpenTelemetry exporter and the netprobe HTTP probes use
+// OpenSSL from several threads. Without thread support its locks do nothing
+// and concurrent TLS crashes. OpenSSL's Configure turns threads off when
+// LDFLAGS contains -static.
+#ifndef OPENSSL_THREADS
+#error "OpenSSL was built without thread support; build it without -static in LDFLAGS"
+#endif
 
 namespace visor {
 

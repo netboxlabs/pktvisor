@@ -11,18 +11,21 @@
 #include "UnixFrameSession.h"
 #endif
 #include "InputStream.h"
-#include "pb/dnstap.pb.h"
 #include "utils.h"
 #ifdef __GNUC__
 #pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#pragma GCC diagnostic ignored "-Woverflow"
 #pragma GCC diagnostic ignored "-Wold-style-cast"
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #pragma GCC diagnostic ignored "-Wzero-as-null-pointer-constant"
 #endif
+#include "pb/dnstap.pb.h"
 #include <pcapplusplus/DnsLayer.h>
 #ifdef __GNUC__
 #pragma GCC diagnostic pop
 #endif
+#include <atomic>
 #include <bitset>
 #include <spdlog/spdlog.h>
 #include <unordered_map>
@@ -52,11 +55,15 @@ class DnstapInputStream : public visor::InputStream
     std::shared_ptr<uvw::async_handle> _async_h;
     std::shared_ptr<uvw::timer_handle> _timer;
 
+    // sessions are keyed by their client handle, not its fd: a handle that is closing no longer has one
     std::shared_ptr<uvw::pipe_handle> _unix_server_h;
-    std::unordered_map<uv_os_fd_t, std::unique_ptr<FrameSessionData<uvw::pipe_handle>>> _unix_sessions;
+    std::unordered_map<const uvw::pipe_handle *, std::unique_ptr<FrameSessionData<uvw::pipe_handle>>> _unix_sessions;
 
     std::shared_ptr<uvw::tcp_handle> _tcp_server_h;
-    std::unordered_map<uv_os_fd_t, std::unique_ptr<FrameSessionData<uvw::tcp_handle>>> _tcp_sessions;
+    std::unordered_map<const uvw::tcp_handle *, std::unique_ptr<FrameSessionData<uvw::tcp_handle>>> _tcp_sessions;
+
+    // the sessions are only touched on the loop thread, so info_json reads their count from here
+    std::atomic<std::size_t> _clients{0};
 
     static const inline ConfigsDefType _config_defs = {
         "tcp",
@@ -67,6 +74,7 @@ class DnstapInputStream : public visor::InputStream
     void _read_frame_stream_file();
     void _create_frame_stream_unix_socket();
     void _create_frame_stream_tcp_socket();
+    void _close_unstarted_loop();
 
     inline bool _filtering([[maybe_unused]] const ::dnstap::Dnstap &d)
     {

@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include "InputResourcesStreamHandler.h"
+#include "PrometheusSerializer.h"
 #include "Policies.h"
 
 namespace visor::handler::resources {
@@ -15,6 +16,7 @@ InputResourcesStreamHandler::InputResourcesStreamHandler(const std::string &name
     assert(proxy);
     // figure out which input stream we have
     if (proxy) {
+        _input_name = proxy->name();
         _pcap_proxy = dynamic_cast<PcapInputEventProxy *>(proxy);
         _dnstap_proxy = dynamic_cast<DnstapInputEventProxy *>(proxy);
         _mock_proxy = dynamic_cast<MockInputEventProxy *>(proxy);
@@ -81,15 +83,19 @@ void InputResourcesStreamHandler::process_policies_cb(const Policy *policy, Acti
 {
     int16_t policies_number = 0;
     int16_t handlers_count = 0;
+    // the policy's handlers on this input alone: a policy with several taps is attached to each tap's input as its
+    // handlers there are added, so its other inputs' handlers would be counted in part when it is attached and in
+    // full when it is detached
+    auto input_handlers = static_cast<int16_t>(policy->get_handlers_list_size(_input_name));
 
     switch (action) {
     case Action::AddPolicy:
         policies_number = 1;
-        handlers_count = policy->get_handlers_list_size();
+        handlers_count = input_handlers;
         break;
     case Action::RemovePolicy:
         policies_number = -1;
-        handlers_count = -policy->get_handlers_list_size();
+        handlers_count = -input_handlers;
         break;
     }
 
@@ -147,22 +153,22 @@ void InputResourcesMetricsBucket::specialized_merge(const AbstractMetricsBucket 
     }
 }
 
-void InputResourcesMetricsBucket::to_prometheus(std::stringstream &out, Metric::LabelMap add_labels) const
+void InputResourcesMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels) const
 {
     {
         auto [num_events, num_samples, event_rate, event_lock] = event_data_locked(); // thread safe
 
-        event_rate->to_prometheus(out, add_labels);
-        num_events->to_prometheus(out, add_labels);
-        num_samples->to_prometheus(out, add_labels);
+        event_rate->to_prometheus(ser, add_labels);
+        num_events->to_prometheus(ser, add_labels);
+        num_samples->to_prometheus(ser, add_labels);
     }
 
     std::shared_lock r_lock(_mutex);
 
-    _cpu_usage.to_prometheus(out, add_labels);
-    _memory_bytes.to_prometheus(out, add_labels);
-    _policy_count.to_prometheus(out, add_labels);
-    _handler_count.to_prometheus(out, add_labels);
+    _cpu_usage.to_prometheus(ser, add_labels);
+    _memory_bytes.to_prometheus(ser, add_labels);
+    _policy_count.to_prometheus(ser, add_labels);
+    _handler_count.to_prometheus(ser, add_labels);
 }
 
 void InputResourcesMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start_ts, timespec &end_ts, Metric::LabelMap add_labels) const

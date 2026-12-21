@@ -69,7 +69,9 @@ struct NF1_FLOW {
 struct NF5_HEADER {
     struct NF_HEADER_COMMON c;
     uint32_t uptime_ms, time_sec, time_nanosec, flow_sequence;
-    uint8_t engine_type, engine_id, reserved1, reserved2;
+    uint8_t engine_type, engine_id;
+    /* top 2 bits: sampling mode; other 14: sampling interval */
+    uint16_t sampling_interval;
 };
 #pragma pack(pop)
 
@@ -186,8 +188,12 @@ struct NF9_DATA_FLOWSET_HEADER {
 #define NF9_IPV6_SRC_MASK 29
 #define NF9_IPV6_DST_MASK 30
 /* ... */
+#define NF9_SAMPLING_INTERVAL 34
+/* ... */
 #define NF9_ENGINE_TYPE 38
 #define NF9_ENGINE_ID 39
+/* ... */
+#define NF9_FLOW_SAMPLER_RANDOM_INTERVAL 50
 /* ... */
 #define NF9_IP_PROTOCOL_VERSION 60
 #define NF9_DIRECTION 61
@@ -259,12 +265,21 @@ struct NF10_DATA_FLOWSET_HEADER {
 #define NF10_IPV6_SRC_MASK 29
 #define NF10_IPV6_DST_MASK 30
 /* ... */
+#define NF10_SAMPLING_INTERVAL 34
+/* ... */
 #define NF10_ENGINE_TYPE 38
 #define NF10_ENGINE_ID 39
+/* ... */
+#define NF10_SAMPLER_RANDOM_INTERVAL 50
 /* ... */
 #define NF10_IP_PROTOCOL_VERSION 60
 #define NF10_DIRECTION 61
 #define NF10_IPV6_NEXT_HOP 62
+/* ... */
+#define NF10_SAMPLING_PACKET_INTERVAL 305
+#define NF10_SAMPLING_PACKET_SPACE 306
+/* ... */
+#define NF10_SAMPLING_PROBABILITY 311
 
 /* A record in a NetFlow v.9 template record */
 struct peer_nf9_record {

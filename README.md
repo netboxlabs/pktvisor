@@ -1,8 +1,8 @@
 ![pktvisor](docs/images/pktvisor-header.png)
 
-[![Build status](https://github.com/orb-community/pktvisor/workflows/Build/badge.svg)](https://github.com/orb-community/pktvisor/actions)
-[![CodeQL](https://github.com/orb-community/pktvisor/workflows/CodeQL/badge.svg)](https://github.com/orb-community/pktvisor/security/code-scanning)
-[![CodeCov](https://codecov.io/gh/orb-community/pktvisor/branch/develop/graph/badge.svg)](https://app.codecov.io/gh/orb-community/pktvisor/tree/develop)
+[![Build status](https://github.com/netboxlabs/pktvisor/workflows/Build/badge.svg)](https://github.com/netboxlabs/pktvisor/actions)
+[![CodeQL](https://github.com/netboxlabs/pktvisor/workflows/CodeQL/badge.svg)](https://github.com/netboxlabs/pktvisor/security/code-scanning)
+[![CodeCov](https://codecov.io/gh/netboxlabs/pktvisor/branch/develop/graph/badge.svg)](https://app.codecov.io/gh/netboxlabs/pktvisor/tree/develop)
 
 <p align="left">
   <strong>
@@ -38,7 +38,7 @@ The [stream analyzer system](src/handlers) includes full application layer analy
 * Set Cardinality
 * GeoIP/ASN
 
-Please see the list of [current metrics](https://github.com/orb-community/pktvisor/wiki/Current-Metrics) or the [sample metric output](https://github.com/orb-community/pktvisor/wiki/Sample-pktvisor-Output-Data).
+Please see the list of [current metrics](https://github.com/netboxlabs/pktvisor/wiki/Current-Metrics) or the [sample metric output](https://github.com/netboxlabs/pktvisor/wiki/Sample-pktvisor-Output-Data).
 
 pktvisor has its origins in observability of critical internet infrastructure in support of DDoS protection, traffic
 engineering, and ongoing operations.
@@ -55,17 +55,17 @@ the [Network](src/handlers/net) and [DNS](src/handlers/dns) stream processors, a
 ### Docker
 
 One of the easiest ways to get started with pktvisor is to use
-the [public docker image](https://hub.docker.com/r/orbcommunity/pktvisor). The image contains the collector
+the [public docker image](https://hub.docker.com/r/netboxlabs/pktvisor). The image contains the collector
 agent (`pktvisord`), the command line UI (`pktvisor-cli`) and the pcap and dnstap file analyzer (`pktvisor-reader`). When running
 the container, you specify which tool to run.
 
 1. *Pull the container*
 
 ```
-docker pull orbcommunity/pktvisor
+docker pull netboxlabs/pktvisor
 ``` 
 
-or use `orbcommunity/pktvisor:latest-develop` to get the latest development version.
+or use `netboxlabs/pktvisor:latest-develop` to get the latest development version.
 
 2. *Start the collector agent*
 
@@ -75,7 +75,7 @@ _Note that this step requires docker host networking_ to observe traffic outside
 that [currently only Linux supports host networking](https://docs.docker.com/network/host/):
 
 ```
-docker run --net=host -d orbcommunity/pktvisor pktvisord eth0
+docker run --net=host -d netboxlabs/pktvisor pktvisord eth0
 ```
 
 If the container does not stay running, check the `docker logs` output.
@@ -87,13 +87,13 @@ UI (`pktvisor-cli`) in the foreground, and exit when Ctrl-C is pressed. It conne
 the built in REST API.
 
 ```
-docker run -it --rm --net=host orbcommunity/pktvisor pktvisor-cli
+docker run -it --rm --net=host netboxlabs/pktvisor pktvisor-cli
 ```
 
 ### Linux Static Binary (AppImage, x86_64)
 
 You may also use the Linux all-in-one binary, built with [AppImage](https://appimage.org/), which is available for
-download [on the Releases page](https://github.com/orb-community/pktvisor/releases). It is designed to work on all modern
+download [on the Releases page](https://github.com/netboxlabs/pktvisor/releases). It is designed to work on all modern
 Linux distributions and does not require installation or any other dependencies.
 
 ```shell
@@ -152,7 +152,7 @@ chmod +x pktvisor-reader-x86_64
 We are working on support for additional operating systems, CPU architectures and packaging systems. If you do not see your binary available, please see the [Build](#build) section below to build your own.
 
 If you have a preferred installation method that you would like to see support
-for, [please create an issue](https://github.com/ns1/pktvisor/issues/new).
+for, [please create an issue](https://github.com/netboxlabs/pktvisor/issues/new).
 
 ### Execute Pktvisord binary without root
 Pktvisord uses libpcap to capture PCAP from the desired interface. To do so, it needs system network capture permissions.
@@ -168,7 +168,7 @@ sudo setcap cap_net_raw,cap_net_admin=eip /<full_path>/pktvisord-x86_64
 Current command line options are described with:
 
 ```
-docker run --rm orbcommunity/pktvisor pktvisord --help
+docker run --rm netboxlabs/pktvisor pktvisord --help
 ```
 
 or
@@ -240,6 +240,20 @@ or
     Prometheus Options:
       --prometheus                          Ignored, Prometheus output always enabled (left for backwards compatibility)
       --prom-instance ID                    Optionally set the 'instance' label to given ID
+    OpenTelemetry Options
+      --otel                                Enable OpenTelemetry OTLP exporter over HTTP(S)
+      --otel-host HOST                      Set OTEL destination host or IP where the data will be pushed to (default: localhost)
+      --otel-path PATH                      Set OTEL destination URL path (default: /v1/metrics)
+      --otel-port PORT                      Set OTEL destination port number (default: 4318)
+      --otel-interval N                     How often, in seconds, the exporter checks for closed windows to push. Each
+                                            window is pushed once, so this bounds how late it arrives (1 to 30, default: 5)
+      --otel-tls                            Push over TLS. The OTEL destination's certificate must name the host and
+                                            chain to a CA the system trusts, or to one in --otel-tls-ca
+      --otel-tls-ca FILE                    With --otel-tls, verify the OTEL destination against only the CA
+                                            certificates in FILE (PEM)
+      --otel-tls-cert FILE                  With --otel-tls, present this client certificate (PEM) to the OTEL
+                                            destination, with the key in --otel-tls-key
+      --otel-tls-key FILE                   The private key (PEM) of --otel-tls-cert
     Metric Enrichment Options:
       --iana-service-port-registry FILE     IANA Service Name and Transport Protocol Port Number Registry file in CSV format
       --default-service-registry FILE       Default IANA Service Name Port Number Registry CSV file to be loaded if no other is specified
@@ -251,7 +265,9 @@ or
       -H HOSTSPEC                           Specify subnets (comma separated) to consider HOST, in CIDR form. In live capture this
                                             /may/ be detected automatically from capture device but /must/ be specified for pcaps.
                                             Example: "10.0.1.0/24,10.0.2.1/32,2001:db8::/64"
-                                            Specifying this for live capture will append to any automatic detection.
+                                            For live capture, specifying this defines the host set explicitly and
+                                            disables automatic detection from the capture device; list every address
+                                            family (IPv4 and IPv6) you need.
                                                           
 ```
 
@@ -302,7 +318,7 @@ visor:
             config:
               only_qname_suffix:
                 - ".google.com"
-                - ".ns1.com"
+                - ".netboxlabs.com"
     mytcp:
       kind: collection
       input:
@@ -316,11 +332,63 @@ visor:
             type: dns
 ```
 
+#### Policy attributes
+
+A policy can have an `attributes` mapping, next to `kind`, `input`, `handlers` and `config`. Every series of every handler
+of the policy carries these attributes, in the OpenTelemetry (OTLP) push and in the Prometheus output. The JSON output
+does not carry them.
+
+```yaml
+visor:
+  policies:
+    mysocket:
+      kind: collection
+      attributes:
+        netbox.site.name: dc-west
+        netbox.tenant.name: acme
+        netbox.device.asset_tag: "007"
+      input:
+        tap: unix_dnstap
+        input_type: dnstap
+      handlers:
+        modules:
+          default_dns:
+            type: dns
+```
+
+* A value is a scalar, kept as the text written: `"007"` stays `007`. Quote a value whose exact text matters. A map, a list, a
+  null or an empty value is refused. The one exception is a backslash followed by three digits, which is rewritten as `\092`
+  and those digits (`C:\123` becomes `C:\092123`), as in every label value pktvisor exports.
+* A key starts with an ASCII letter and is valid UTF-8; an empty key, or one that starts with a digit, an underscore or any
+  other character (`__name__` included), is refused. A null `attributes` is the same as none.
+* OTLP carries each key as written. Prometheus writes each key with every character outside `[A-Za-z0-9_]` replaced by `_`,
+  one `_` per character, so `netbox.site.name` becomes `netbox_site_name` and `sité` becomes `sit_`.
+* The policy does not load if two keys have the same Prometheus name (`netbox.site.name` and `netbox_site_name`).
+* The policy does not load if a key is, or becomes after that conversion, a label pktvisor sets on the policy's series: `policy`,
+  `handler`, `tap`, `le`, `quantile`, `instance` when `--prom-instance` (or `prom_instance` in the configuration file) is set, or a label of one of the policy's handlers.
+  The labels of each handler are:
+
+  | Handler | Own labels |
+  |---|---|
+  | `net` v1 | `lat`, `lon`, `geo_loc`, `asn`, `ipv4`, `ipv6` |
+  | `net` v2 | `direction`, `lat`, `lon`, `geo_loc`, `asn`, `ipv4`, `ipv6` |
+  | `dns` v1 | `lat`, `lon`, `geo_loc`, `asn`, `ecs`, `qname`, `port`, `qtype`, `rcode` |
+  | `dns` v2 | `direction`, `lat`, `lon`, `geo_loc`, `asn`, `ecs`, `qname`, `port`, `qtype`, `rcode` |
+  | `dhcp` | `client`, `server` |
+  | `flow` | `device`, `device_interface`, `lat`, `lon`, `conversation`, `geo_loc`, `asn`, `ip`, `port`, `ip_port`, `dscp`, `ecn`, `interface` |
+  | `netprobe` | `target`, `status_code`, `rcode` |
+  | `pcap`, `bgp`, `input_resources` | none |
+
+* The `netprobe` handler also takes attributes per target, see its [README](src/handlers/netprobe/README.md).
+* A pktvisor version without this feature ignores the policy's own `attributes` and runs the policy without them. It reads
+  per-target `attributes` as input config: an all-digit value past 2^64 makes it refuse the policy, and policies that differ
+  only in their target attributes get separate inputs.
+
 If running in a Docker container, you must mount the configuration file into the container. For example, if the configuration file
 is on the host at `/local/pktvisor/agent.yaml`, you can mount it into the container and use it with this command:
 
 ```shell
-docker run -v /local/pktvisor:/usr/local/pktvisor/ --net=host orbcommunity/pktvisor pktvisord --config /usr/local/pktvisor/agent.yaml --admin-api
+docker run -v /local/pktvisor:/usr/local/pktvisor/ --net=host netboxlabs/pktvisor pktvisord --config /usr/local/pktvisor/agent.yaml --admin-api
 ```
 
 
@@ -331,7 +399,7 @@ summarization, which is by default a sliding 5 minute time window. It can also c
 host.
 
 ```
-docker run --rm orbcommunity/pktvisor pktvisor-cli -h
+docker run --rm netboxlabs/pktvisor pktvisor-cli -h
 ```
 
 ```shell
@@ -367,7 +435,7 @@ using a tool such as [golang-dnstap](https://github.com/dnstap/golang-dnstap).
 Both take many of the same options, and do all of the same analysis, as `pktvisord` for live capture. pcap files may include Flow capture data.
 
 ```
-docker run --rm orbcommunity/pktvisor pktvisor-reader --help
+docker run --rm netboxlabs/pktvisor pktvisor-reader --help
 ```
 
 ```shell
@@ -396,7 +464,9 @@ docker run --rm orbcommunity/pktvisor pktvisor-reader --help
       --geo-asn FILE        GeoLite2 ASN database to use for IP to ASN mapping (if enabled)
       -H HOSTSPEC           Specify subnets (comma separated) to consider HOST, in CIDR form. In live capture this /may/ be detected automatically
                             from capture device but /must/ be specified for pcaps. Example: "10.0.1.0/24,10.0.2.1/32,2001:db8::/64"
-                            Specifying this for live capture will append to any automatic detection.
+                            For live capture, specifying this defines the host set explicitly and
+                            disables automatic detection from the capture device; list every address
+                            family (IPv4 and IPv6) you need.
 
 ```
 
@@ -404,7 +474,7 @@ You can use the docker container by passing in a volume referencing the director
 output will contain the JSON summarization output, which you can capture or pipe into other tools, for example:
 ```
 
-$ docker run --rm -v /pktvisor/src/tests/fixtures:/pcaps orbcommunity/pktvisor pktvisor-reader /pcaps/dns_ipv4_udp.pcap | jq .
+$ docker run --rm -v /pktvisor/src/tests/fixtures:/pcaps netboxlabs/pktvisor pktvisor-reader /pcaps/dns_ipv4_udp.pcap | jq .
 
 [2021-03-11 18:45:04.572] [pktvisor] [info] Load input plugin: PcapInputModulePlugin dev.visor.module.input/1.0
 [2021-03-11 18:45:04.573] [pktvisor] [info] Load handler plugin: DnsHandler dev.visor.module.handler/1.0
@@ -524,14 +594,66 @@ You can set the `instance` label by passing `--prom-instance ID`
 
 If you are interested in centralized collection
 using [remote write](https://prometheus.io/docs/operating/integrations/#remote-endpoints-and-storage), including to
-cloud providers, there is a [docker image available](https://hub.docker.com/r/orbcommunity/pktvisor-prom-write) to make this
+cloud providers, there is a [docker image available](https://hub.docker.com/r/netboxlabs/pktvisor-prom-write) to make this
 easy. See [centralized_collection/prometheus](centralized_collection/prometheus) for more.
+
+To run pktvisor as a sidecar in Kubernetes and scrape it with Prometheus, see
+[centralized_collection/k8s](centralized_collection/k8s).
 
 Also see [getorb.io](https://getorb.io) for information on connecting pktvisor agents to the Orb observability platform.
 
+#### OpenTelemetry (OTLP) Push
+
+With `--otel`, `pktvisord` pushes the metrics of every policy to an OpenTelemetry Collector, or any other OTLP/HTTP
+receiver. It pushes each closed time window once, to `http://localhost:4318/v1/metrics` unless `--otel-host`,
+`--otel-port` or `--otel-path` say otherwise.
+
+```shell
+pktvisord --otel --otel-host collector.example eth0
+```
+
+With `--otel-tls`, it pushes over HTTPS and verifies the collector:
+
+* The collector's certificate must name `--otel-host`, as a DNS name or an IP address, and chain to a CA the system
+  trusts. For a collector whose certificate is self-signed or signed by a private CA, give that CA (PEM) with
+  `--otel-tls-ca`. `pktvisord` then trusts only the CAs in that file.
+* A name that ends in a dot, such as `collector.example.`, is looked up with the dot. The certificate is checked
+  against the name without it, which is also the TLS server name `pktvisord` sends.
+* For a collector that asks for a client certificate, give one with `--otel-tls-cert`, and its key with
+  `--otel-tls-key`. `pktvisord` sends it only to a collector it has verified.
+* A CA, certificate or key file that `pktvisord` cannot use stops it at startup, with the file's name. There is no
+  option for a key's passphrase.
+
+```shell
+pktvisord --otel --otel-tls --otel-host collector.example \
+  --otel-tls-ca /etc/pktvisor/collector-ca.pem \
+  --otel-tls-cert /etc/pktvisor/pktvisor.pem --otel-tls-key /etc/pktvisor/pktvisor-key.pem eth0
+```
+
+In a configuration file, the same options go under `visor.config`:
+
+```yaml
+version: "1.0"
+
+visor:
+  config:
+    otel: true
+    otel_host: collector.example
+    otel_tls: true
+    otel_tls_ca: /etc/pktvisor/collector-ca.pem
+```
+
+Each wait in a push has a limit: 5 seconds to connect, and for each step of the TLS handshake; 10 seconds for each send,
+and for each wait for the collector's answer or for it to close the TLS connection. A collector that sends a little at a
+time can hold a push longer. A push that fails is not retried, and its window is lost. `pktvisord` logs the first push
+that fails, with the reason, and the first push that succeeds after it.
+
+A connect that times out does not go on to the host's next address. If `--otel-host` is a name whose first address,
+often an IPv6 one, drops packets, every push fails: give `--otel-host` an address that answers.
+
 ### REST API
 
-REST API documentation is available in [OpenAPI Format](https://app.swaggerhub.com/apis/orb-community/pktvisor/3.0.0-oas3)
+REST API documentation is available in [OpenAPI Format](https://app.swaggerhub.com/apis/netboxlabs/pktvisor/3.0.0-oas3)
 
 Please note that the administration control plane API (`--admin-api`) is currently undergoing heavy iteration and so is
 not yet documented. If you have a use case that requires the administration API, please [contact us](#contact-us) to
@@ -545,7 +667,7 @@ ingress and egress traffic:
 ```
 docker run --rm --net=host -d \
     --mount type=bind,source=/opt/geo,target=/geo \
-    orbcommunity/pktvisor pktvisord \
+    netboxlabs/pktvisor pktvisord \
     --geo-city /geo/GeoIP2-City.mmdb \
     --geo-asn /geo/GeoIP2-ISP.mmdb \
     -H 192.168.0.54/32,127.0.0.1/32 \
@@ -574,10 +696,10 @@ Please [contact us](#contact-us) if you have any questions on installation, use,
 
 We are very interested in hearing about your use cases, feature requests, and other feedback!
 
-* [File an issue](https://github.com/orb-community/pktvisor/issues/new)
-* See existing [issues](https://github.com/orb-community/pktvisor/issues)
-* Start a [Discussion](https://github.com/orb-community/pktvisor/discussions)
-* [Join us on Slack](https://join.slack.com/t/orb-community/shared_invite/zt-qqsm5cb4-9fsq1xa~R3h~nX6W0sJzmA)
+* [File an issue](https://github.com/netboxlabs/pktvisor/issues/new)
+* See existing [issues](https://github.com/netboxlabs/pktvisor/issues)
+* Start a [Discussion](https://github.com/netboxlabs/pktvisor/discussions)
+* [Join us on Slack](https://join.slack.com/t/netboxlabs/shared_invite/zt-qqsm5cb4-9fsq1xa~R3h~nX6W0sJzmA)
 * Send mail to [info@pktvisor.dev](mailto:info@pktvisor.dev)
 
 ## Build
@@ -591,11 +713,11 @@ pktvisor is developed and tested on Linux and OSX. A Windows port is in progress
 
 #### Dependencies
 
-* [Conan](https://conan.io/) 1.X C++ package manager
-* CMake >= 3.13 (`cmake`)
+* [Conan](https://conan.io/) 2.X C++ package manager
+* CMake >= 3.24 (`cmake`)
 * C++ compiler supporting C++17
 
-For the list of packages included by conan, see [conanfile.txt](conanfile.txt)
+For the list of packages included by conan, see [conanfile.py](conanfile.py)
 
 #### Building
 
@@ -603,12 +725,12 @@ The general build steps are:
 
 ```
 # clone the repository
-git clone https://github.com/orb-community/pktvisor.git
-cd pktvisor
-mkdir build && cd build
-
+git clone https://github.com/netboxlabs/pktvisor.git
+cd pktvisor/
+conan profile detect -f
+cd build/
 # configure and handle dependencies 
-cmake -DCMAKE_BUILD_TYPE=Release ..
+cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=./cmake/conan_provider.cmake ..
 
 # build and run tests
 make all test
@@ -618,8 +740,8 @@ bin/pktvisord --help
 ```
 
 As development environments can vary widely, please see
-the [Dockerfile](https://github.com/orb-community/pktvisor/blob/master/docker/Dockerfile)
-and [Continuous Integration build file](https://github.com/orb-community/pktvisor/blob/master/.github/workflows/build.yml) for
+the [Dockerfile](https://github.com/netboxlabs/pktvisor/blob/master/docker/Dockerfile)
+and [Continuous Integration build file](https://github.com/netboxlabs/pktvisor/blob/master/.github/workflows/build.yml) for
 reference.
 
 ## Contribute
@@ -630,8 +752,11 @@ process.
 Please open Pull Requests against the `develop` branch. If you are considering a larger
 contribution, [please contact us](#contact-us) to discuss your design.
 
-See the [NS1 Contribution Guidelines](https://github.com/ns1/community) for more information.
+See the [Contribution Guidelines](CONTRIBUTING.md) for more information.
 
 ## License
 
 This code is released under Mozilla Public License 2.0. You can find terms and conditions in the LICENSE file.
+
+## Required Notice
+Copyright NetBox Labs, Inc.

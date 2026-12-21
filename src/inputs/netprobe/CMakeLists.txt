@@ -1,12 +1,12 @@
 message(STATUS "Input Module: Net Probe")
 
-set_directory_properties(PROPERTIES CORRADE_USE_PEDANTIC_FLAGS ON)
-
-corrade_add_static_plugin(VisorInputNetProbe
-        ${CMAKE_CURRENT_BINARY_DIR}
-        NetProbeInput.conf
+add_library(VisorInputNetProbe STATIC
         NetProbeInputModulePlugin.cpp
         NetProbeInputStream.cpp
+        DnsMessage.cpp
+        DnsProbe.cpp
+        DohProbe.cpp
+        HttpProbe.cpp
         PingProbe.cpp
         TcpProbe.cpp
         )
@@ -17,16 +17,15 @@ target_include_directories(VisorInputNetProbe
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         )
 
+find_package(uvw REQUIRED)
+
 target_link_libraries(VisorInputNetProbe
         PUBLIC
         Visor::Core
         Visor::Lib::Tcp
-        ${CONAN_LIBS_LIBUV}
-        ${CONAN_LIBS_UVW}
-        ${CONAN_LIBS_PCAPPLUSPLUS}
-        ${CONAN_LIBS_PTHREADS4W}
-        ${CONAN_LIBS_LIBPCAP}
-        ${CONAN_LIBS_NPCAP}
+        Visor::Lib::Dns
+        Visor::Lib::Http
+        uvw::uvw
         )
 
 set(VISOR_STATIC_PLUGINS ${VISOR_STATIC_PLUGINS} Visor::Input::NetProbe PARENT_SCOPE)
@@ -36,8 +35,9 @@ add_executable(unit-tests-input-netprobe test_netprobe.cpp)
 
 target_link_libraries(unit-tests-input-netprobe
         PRIVATE
-        Visor::Input::NetProbe
-        Visor::Lib::Test)
+        Visor::Handler::NetProbe
+        Visor::Lib::Test
+        httplib::httplib)
 
 add_test(NAME unit-tests-input-netprobe
         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/src

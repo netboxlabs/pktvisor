@@ -5,6 +5,7 @@
 #pragma once
 
 #include "AbstractMetricsManager.h"
+#include "PrometheusSerializer.h"
 #include "PcapInputStream.h"
 #include "StreamHandler.h"
 #ifdef __GNUC__
@@ -17,7 +18,6 @@
 #ifdef __GNUC__
 #pragma GCC diagnostic pop
 #endif
-#include <Corrade/Utility/Debug.h>
 #include <limits>
 #include <string>
 
@@ -77,7 +77,7 @@ public:
     // visor::AbstractMetricsBucket
     void specialized_merge(const AbstractMetricsBucket &other, Metric::Aggregate agg_operator) override;
     void to_json(json &j) const override;
-    void to_prometheus(std::stringstream &out, Metric::LabelMap add_labels = {}) const override;
+    void to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels = {}) const override;
     void to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start_ts, timespec &end_ts, Metric::LabelMap add_labels = {}) const override;
     void update_topn_metrics(size_t, uint64_t) override
     {
@@ -107,6 +107,13 @@ public:
 
 class BgpTcpSessionData final : public TcpSessionData
 {
+    // a BGP message starts with a marker of 16 bytes of ones, then its length (header included) and its type
+    static constexpr size_t MARKER_SIZE = 16;
+    static constexpr size_t HEADER_SIZE = MARKER_SIZE + 3;
+
+    // whether the data so far ended on a message boundary, so the next byte starts a message
+    bool _synced{false};
+
 public:
     BgpTcpSessionData(got_msg_cb got_data_handler)
         : TcpSessionData(got_data_handler)
@@ -152,6 +159,11 @@ public:
     ~BgpStreamHandler() = default;
 
     // visor::AbstractModule
+    std::vector<std::string> own_label_names() const override
+    {
+        return {};
+    }
+
     std::string schema_key() const override
     {
         return BGP_SCHEMA;

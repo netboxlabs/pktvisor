@@ -1,8 +1,15 @@
 #include "utils.h"
 #include "EndianPortable.h"
+#include <pcapplusplus/IpAddress.h>
 #include <pcapplusplus/IpUtils.h>
 #include <fmt/format.h>
 #include <sstream>
+#include <utility> // std::pair
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
 
 namespace visor::lib::utils {
 
@@ -70,12 +77,10 @@ std::optional<IPv6subnetList::const_iterator> match_subnet(IPv6subnetList &ipv6_
 
 bool match_subnet(IPv4subnetList &ipv4_list, IPv6subnetList &ipv6_list, const std::string &ip_val)
 {
-    pcpp::IPv4Address ipv4;
-    pcpp::IPv6Address ipv6;
-    if (ipv4 = pcpp::IPv4Address(ip_val); ipv4.isValid()) {
-        return match_subnet(ipv4_list, ipv4.toInt()).has_value();
-    } else if (ipv6 = pcpp::IPv6Address(ip_val); ipv6.isValid()) {
-        return match_subnet(ipv6_list, ipv6.toBytes()).has_value();
+    if (pcpp::IPv4Address::isValidIPv4Address(ip_val)) {
+        return match_subnet(ipv4_list, pcpp::IPv4Address(ip_val).toInt()).has_value();
+    } else if (pcpp::IPv6Address::isValidIPv6Address(ip_val)) {
+        return match_subnet(ipv6_list, pcpp::IPv6Address(ip_val).toBytes()).has_value();
     }
     return false;
 }
@@ -136,11 +141,17 @@ void parse_host_specs(const std::vector<std::string> &host_list, IPv4subnetList 
         auto cidr = host.substr(++delimiter);
         auto not_number = std::count_if(cidr.begin(), cidr.end(),
             [](unsigned char c) { return !std::isdigit(c); });
-        if (not_number) {
+        if (cidr.empty() || not_number) {
             throw UtilsException(fmt::format("invalid CIDR: {}", host));
         }
 
-        auto cidr_number = std::stoi(cidr);
+        // digits only, so stoi fails only on a number too large for an int, which is past any prefix length
+        int cidr_number;
+        try {
+            cidr_number = std::stoi(cidr);
+        } catch (const std::out_of_range &) {
+            throw UtilsException(fmt::format("invalid CIDR: {}", host));
+        }
         if (ip.find(':') != std::string::npos) {
             if (cidr_number < 0 || cidr_number > 128) {
                 throw UtilsException(fmt::format("invalid CIDR: {}", host));
@@ -160,6 +171,34 @@ void parse_host_specs(const std::vector<std::string> &host_list, IPv4subnetList 
             }
             ipv4_list.push_back({ipv4, static_cast<uint8_t>(cidr_number), host});
         }
+    }
+}
+
+void append_interface_host_subnets(
+    bool host_set_provided,
+    const std::vector<std::pair<in_addr, uint8_t>> &v4_addrs,
+    const std::vector<std::pair<in6_addr, uint8_t>> &v6_addrs,
+    IPv4subnetList &host_ipv4,
+    IPv6subnetList &host_ipv6)
+{
+    // An explicit host_spec is authoritative: do not widen it with the capture
+    // interface's own address/subnet. (When no host_spec is given, the interface
+    // subnet is added on purpose, to distinguish inside vs. outside traffic.)
+    if (host_set_provided) {
+        return;
+    }
+    char buf[INET6_ADDRSTRLEN];
+    for (const auto &[addr, prefix] : v4_addrs) {
+        if (inet_ntop(AF_INET, &addr, buf, sizeof(buf)) == nullptr) {
+            continue;
+        }
+        host_ipv4.push_back({addr, prefix, std::string(buf) + "/" + std::to_string(prefix)});
+    }
+    for (const auto &[addr, prefix] : v6_addrs) {
+        if (inet_ntop(AF_INET6, &addr, buf, sizeof(buf)) == nullptr) {
+            continue;
+        }
+        host_ipv6.push_back({addr, prefix, std::string(buf) + "/" + std::to_string(prefix)});
     }
 }
 

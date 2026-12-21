@@ -2,6 +2,14 @@
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/catch_test_visor.hpp>
 
+#include <catch2/otel_helpers.hpp>
+#include <bitset>
+#include <chrono>
+#include <ctime>
+#include <opentelemetry/proto/metrics/v1/metrics.pb.h>
+#include <sstream>
+#include <thread>
+
 #include "DnsStreamHandler.h"
 #include "GeoDB.h"
 #include "PcapInputStream.h"
@@ -38,7 +46,7 @@ TEST_CASE("Ensure we use only pktvisor DnsLayer", "[pcap][ipv4][dns]")
     pcpp::RawPacket rawPacket;
 
     while (reader->getNextPacket(rawPacket)) {
-        pcpp::Packet dnsRequest(&rawPacket, pcpp::TCP | pcpp::UDP);
+        pcpp::Packet dnsRequest(&rawPacket, pcpp::OsiModelTransportLayer);
         if (dnsRequest.isPacketOfType(pcpp::UDP)) {
             CHECK(dnsRequest.getLayerOfType<pcpp::UdpLayer>() != nullptr);
         } else {
@@ -128,12 +136,12 @@ TEST_CASE("Parse DNS TCP IPv4 tests", "[pcap][ipv4][tcp][dns]")
     CHECK(j["unknown"]["top_qname2_xacts"][0]["estimate"] == 210);
 }
 
-TEST_CASE("Parse DNS TCP tests with limit", "[pcap][ipv4][tcp][dns]")
+TEST_CASE("Parse DNS TCP connections the capture joined without their SYN", "[pcap][ipv4][tcp][dns]")
 {
+    // no SYN in this capture: PcapPlusPlus skips the empty ACK before each query and opens the connection on it
     PcapInputStream stream{"pcap-test"};
-    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp.pcap");
+    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp_no_syn.pcap");
     stream.config_set("bpf", "");
-    stream.config_set<uint64_t>("tcp_packet_reassembly_cache_limit", 10);
 
     visor::Config c;
     auto stream_proxy = stream.add_event_proxy(c);
@@ -145,20 +153,113 @@ TEST_CASE("Parse DNS TCP tests with limit", "[pcap][ipv4][tcp][dns]")
     dns_handler.stop();
     stream.stop();
 
-    auto counters = dns_handler.metrics()->bucket(0)->counters(TransactionDirection::unknown);
     auto event_data = dns_handler.metrics()->bucket(0)->event_data_locked();
-    json j;
-    dns_handler.metrics()->bucket(0)->to_json(j);
+    CHECK(event_data.num_events->value() == 20);
 
-    CHECK(event_data.num_events->value() == 140);
-    CHECK(counters.TCP.value() == 70);
-    CHECK(counters.IPv4.value() == 70);
-    CHECK(counters.IPv6.value() == 0);
-    CHECK(counters.xacts.value() == 70);
+    auto counters = dns_handler.metrics()->bucket(0)->counters(TransactionDirection::unknown);
+    CHECK(counters.xacts.value() == 10);
     CHECK(counters.timeout.value() == 0);
     CHECK(counters.orphan.value() == 0);
-    CHECK(j["unknown"]["top_qname2_xacts"][0]["name"] == ".test.com");
-    CHECK(j["unknown"]["top_qname2_xacts"][0]["estimate"] == 70);
+}
+
+TEST_CASE("Parse DNS TCP replies at the time of their own packet", "[pcap][ipv4][tcp][dns]")
+{
+    // one connection, three transactions: answered in 2 ms, in 500 ms, and after 6 s, past the 5 s transaction TTL
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp_slow_replies.pcap");
+    stream.config_set("bpf", "");
+
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    DnsStreamHandler dns_handler{"dns-test", stream_proxy, &c};
+
+    dns_handler.start();
+    stream.start();
+    dns_handler.stop();
+    stream.stop();
+
+    auto event_data = dns_handler.metrics()->bucket(0)->event_data_locked();
+    CHECK(event_data.num_events->value() == 6);
+
+    auto counters = dns_handler.metrics()->bucket(0)->counters(TransactionDirection::unknown);
+    CHECK(counters.xacts.value() == 2);
+    CHECK(counters.timeout.value() == 1);
+    CHECK(counters.orphan.value() == 0);
+}
+
+TEST_CASE("Parse DNS TCP replies in the direction of the side that sent them", "[pcap][ipv4][tcp][dns]")
+{
+    // the host answers two queries on one connection. Its first reply arrives out of order, and PcapPlusPlus releases
+    // the reply's tail while it processes the client's next query
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp_reordered_reply.pcap");
+    stream.config_set("bpf", "");
+    stream.config_set("host_spec", "127.0.0.2/32");
+    stream.parse_host_spec();
+
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    DnsStreamHandler dns_handler{"dns-test", stream_proxy, &c};
+
+    dns_handler.start();
+    stream.start();
+    dns_handler.stop();
+    stream.stop();
+
+    auto event_data = dns_handler.metrics()->bucket(0)->event_data_locked();
+    CHECK(event_data.num_events->value() == 4);
+
+    auto counters = dns_handler.metrics()->bucket(0)->counters(TransactionDirection::in);
+    CHECK(counters.xacts.value() == 2);
+    CHECK(counters.orphan.value() == 0);
+}
+
+TEST_CASE("Parse DNS TCP tests with limit", "[pcap][ipv4][tcp][dns]")
+{
+    // PcapPlusPlus ignores the later packets of a flow the cache limit closed until it purges the flow, by the wall clock
+    // in whole seconds from the stream's construction; then they open a new connection. No purge runs in a run that
+    // starts and ends in the same second, so a run that crosses a second is repeated.
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        auto started = std::time(nullptr);
+
+        PcapInputStream stream{"pcap-test"};
+        stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_tcp.pcap");
+        stream.config_set("bpf", "");
+        stream.config_set<uint64_t>("tcp_packet_reassembly_cache_limit", 10);
+
+        visor::Config c;
+        auto stream_proxy = stream.add_event_proxy(c);
+        c.config_set<uint64_t>("num_periods", 1);
+        DnsStreamHandler dns_handler{"dns-test", stream_proxy, &c};
+
+        dns_handler.start();
+        stream.start();
+        dns_handler.stop();
+        stream.stop();
+
+        if (std::time(nullptr) != started) {
+            continue;
+        }
+
+        auto counters = dns_handler.metrics()->bucket(0)->counters(TransactionDirection::unknown);
+        auto event_data = dns_handler.metrics()->bucket(0)->event_data_locked();
+        json j;
+        dns_handler.metrics()->bucket(0)->to_json(j);
+
+        CHECK(event_data.num_events->value() == 140);
+        CHECK(counters.TCP.value() == 70);
+        CHECK(counters.IPv4.value() == 70);
+        CHECK(counters.IPv6.value() == 0);
+        CHECK(counters.xacts.value() == 70);
+        CHECK(counters.timeout.value() == 0);
+        CHECK(counters.orphan.value() == 0);
+        CHECK(j["unknown"]["top_qname2_xacts"][0]["name"] == ".test.com");
+        CHECK(j["unknown"]["top_qname2_xacts"][0]["estimate"] == 70);
+        return;
+    }
+    FAIL("every run crossed a second, so the counts depend on when PcapPlusPlus purged the flows the limit closed");
 }
 
 TEST_CASE("Parse DNS UDP IPv6 tests", "[pcap][ipv6][udp][dns]")
@@ -973,4 +1074,157 @@ TEST_CASE("DNS invalid config", "[dns][filter][config]")
     DnsStreamHandler dns_handler{"dns-test", stream_proxy, &c};
     dns_handler.config_set<bool>("invalid_config", true);
     REQUIRE_THROWS_WITH(dns_handler.start(), "invalid_config is an invalid/unsupported config or filter. The valid configs/filters are: exclude_noerror, only_rcode, only_dnssec_response, answer_count, only_qtype, only_qname, only_qname_suffix, geoloc_notfound, asn_notfound, dnstap_msg_type, public_suffix_list, recorded_stream, xact_ttl_secs, xact_ttl_ms, deep_sample_rate, num_periods, topn_count, topn_percentile_threshold");
+}
+
+TEST_CASE("dnsv2 to_prometheus and to_opentelemetry backends", "[pcap][dnsv2][backends]")
+{
+    visor::input::pcap::PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_ipv4_udp.pcap");
+    stream.config_set("bpf", "");
+
+    visor::Config c;
+    c.config_set<uint64_t>("num_periods", 1);
+    auto stream_proxy = stream.add_event_proxy(c);
+    visor::handler::dns::v2::DnsStreamHandler handler{"dnsv2-test", stream_proxy, &c};
+
+    handler.start();
+    stream.start();
+    handler.stop();
+    stream.stop();
+
+    // DNS v2 slices counters by `direction` label (in/out/unknown), so we
+    // sum across all data points to get the project total. The fixture has
+    // 70 query/reply pairs over UDP IPv4 → 70 xacts total.
+    visor::PrometheusSerializer prom;
+    handler.metrics()->bucket(0)->to_prometheus(prom, {});
+    CHECK(prom.finalize().find("dns_xacts{") != std::string::npos);
+
+    opentelemetry::proto::metrics::v1::ScopeMetrics scope;
+    timespec start_ts{}, end_ts{};
+    handler.metrics()->bucket(0)->to_opentelemetry(scope, start_ts, end_ts, {});
+    using visor::test::otel_gauge_sum;
+    CHECK(otel_gauge_sum(scope, "dns_xacts") == 70);
+    CHECK(otel_gauge_sum(scope, "dns_udp_xacts") == 70);
+    CHECK(otel_gauge_sum(scope, "dns_ipv4_xacts") == 70);
+}
+
+TEST_CASE("DNS v2 specialized_merge aggregates two buckets", "[dns][unit]")
+{
+    auto run = [](const std::string &name,
+                  std::shared_ptr<visor::input::pcap::PcapInputStream> &stream,
+                  std::shared_ptr<visor::Config> &c,
+                  std::shared_ptr<visor::handler::dns::v2::DnsStreamHandler> &h) {
+        stream = std::make_shared<visor::input::pcap::PcapInputStream>(name + "-stream");
+        stream->config_set("pcap_file", std::string("tests/fixtures/dns_udp_tcp_random.pcap"));
+        stream->config_set("bpf", std::string(""));
+        c = std::make_shared<visor::Config>();
+        c->config_set<uint64_t>("num_periods", 1);
+        auto proxy = stream->add_event_proxy(*c);
+        h = std::make_shared<visor::handler::dns::v2::DnsStreamHandler>(name, proxy, c.get());
+        h->start();
+        stream->start();
+        h->stop();
+        stream->stop();
+    };
+
+    std::shared_ptr<visor::input::pcap::PcapInputStream> s1, s2;
+    std::shared_ptr<visor::Config> c1, c2;
+    std::shared_ptr<visor::handler::dns::v2::DnsStreamHandler> h1, h2;
+    run("dns-merge-1", s1, c1, h1);
+    run("dns-merge-2", s2, c2, h2);
+
+    auto *target = const_cast<visor::handler::dns::v2::DnsMetricsBucket *>(h1->metrics()->bucket(0));
+
+    // Capture per-bucket counters before merging so we can assert the sum.
+    // DNS v2 emits per-direction; sum across data points.
+    using visor::test::otel_gauge_sum;
+    auto snapshot_xacts = [](const visor::handler::dns::v2::DnsMetricsBucket *b) {
+        opentelemetry::proto::metrics::v1::ScopeMetrics s;
+        timespec st{}, et{};
+        b->to_opentelemetry(s, st, et, {});
+        return otel_gauge_sum(s, "dns_xacts");
+    };
+    auto pre_b1 = snapshot_xacts(h1->metrics()->bucket(0));
+    auto pre_b2 = snapshot_xacts(h2->metrics()->bucket(0));
+    REQUIRE(pre_b1 > 0);
+    REQUIRE(pre_b2 > 0);
+
+    REQUIRE_NOTHROW(target->specialized_merge(*h2->metrics()->bucket(0), visor::Metric::Aggregate::DEFAULT));
+
+    opentelemetry::proto::metrics::v1::ScopeMetrics scope_after;
+    timespec st{}, et{};
+    target->to_opentelemetry(scope_after, st, et, {});
+    CHECK(otel_gauge_sum(scope_after, "dns_xacts") == pre_b1 + pre_b2);
+}
+
+TEST_CASE("DNS qname that is not UTF-8 is escaped in every output", "[pcap][dns]")
+{
+    PcapInputStream stream{"pcap-test"};
+    stream.config_set("pcap_file", "tests/fixtures/dns_udp_non_utf8_qname.pcap");
+    stream.config_set("bpf", "");
+
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    DnsStreamHandler dns_handler{"dns-test", stream_proxy, &c};
+
+    dns_handler.start();
+    stream.start();
+    dns_handler.stop();
+    stream.stop();
+
+    // The fixture's qname is www.bad<0xff>name.test; byte 0xff is written as \255.
+    const std::string escaped = R"(.bad\255name.test)";
+
+    json j;
+    dns_handler.metrics()->bucket(0)->to_json(j);
+    CHECK(j["unknown"]["top_qname2_xacts"][0]["name"] == escaped);
+    CHECK_NOTHROW(j.dump());
+
+    visor::PrometheusSerializer prom;
+    dns_handler.metrics()->bucket(0)->to_prometheus(prom, {});
+    CHECK(prom.finalize().find(R"(qname=".bad\\255name.test")") != std::string::npos);
+
+    opentelemetry::proto::metrics::v1::ScopeMetrics scope;
+    timespec start_ts{}, end_ts{};
+    dns_handler.metrics()->bucket(0)->to_opentelemetry(scope, start_ts, end_ts, {});
+    std::string qname;
+    for (const auto &m : scope.metrics()) {
+        if (m.name() == "dns_top_qname2_xacts") {
+            for (const auto &point : m.gauge().data_points()) {
+                for (const auto &a : point.attributes()) {
+                    if (a.key() == "qname") {
+                        qname = a.value().string_value();
+                    }
+                }
+            }
+        }
+    }
+    CHECK(qname == escaped);
+
+    // A strict decoder, like the agent's, refuses the whole export when one string is not UTF-8.
+    opentelemetry::proto::metrics::v1::ScopeMetrics decoded;
+    CHECK(decoded.ParseFromString(scope.SerializeAsString()));
+}
+
+// A merged window reads the live bucket while the packet thread adds a direction to it, which it does holding the
+// bucket's lock.
+TEST_CASE("A DNS v2 merge reads nothing of a bucket while a writer holds its lock", "[dns][unit][threads]")
+{
+    std::bitset<visor::GROUP_SIZE> groups;
+    groups.set();
+    DnsMetricsBucket live;
+    live.configure_groups(&groups);
+    live.dir_setup(TransactionDirection::in);
+    auto *lock = live.get_xact_data_locked(TransactionDirection::in).lock.mutex();
+    lock->lock();
+    DnsMetricsBucket merged;
+    std::thread merger([&live, &merged] { merged.merge(live); });
+    // time for a merge that does not wait for the lock to read the bucket
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    bool read_while_locked = merged.has_dir(TransactionDirection::in);
+    lock->unlock();
+    merger.join();
+    CHECK_FALSE(read_while_locked);
+    CHECK(merged.has_dir(TransactionDirection::in));
 }

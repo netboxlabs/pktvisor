@@ -1,0 +1,46 @@
+name: "CodeQL (Go)"
+
+# Lightweight CodeQL for Go that runs on PRs, so it can back a merge gate.
+# code-ql.yml scans C/C++ on pull requests and pushes to develop too, without
+# a build.
+#
+# Code scanning names each analysis by workflow file, job and category, and the
+# code scanning ruleset waits for every analysis develop has. Keep this file
+# name, the job ID `analyze` and the category `/language:go`; changing any of
+# them can leave pull requests waiting for the old analysis.
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop]
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [go]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          languages: ${{ matrix.language }}
+          queries: security-extended
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          category: "/language:${{ matrix.language }}"

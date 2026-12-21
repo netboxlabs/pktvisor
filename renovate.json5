@@ -1,0 +1,142 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  // Inherit the org dependency-security standard (7-day window, strict
+  // filtering, CVE bypass). The central Renovate run reads this file; it is
+  // enrolled in netboxlabs/renovate config.js.
+  extends: [
+    'github>netboxlabs/renovate',
+    'config:recommended',
+    'helpers:pinGitHubActionDigests',
+    ':dependencyDashboard',
+    ':semanticCommits',
+  ],
+  baseBranchPatterns: ['develop'],
+  labels: ['dependencies'],
+  rangeStrategy: 'bump',
+  postUpdateOptions: ['gomodTidy'],
+  // Nothing automerges: pktvisor is a C++ daemon, and a Conan or base-image bump
+  // can pass CI and still change what ships, so a person reviews each PR.
+  semanticCommitType: 'chore',
+  semanticCommitScope: 'deps',
+  prConcurrentLimit: 5,
+
+  packageRules: [
+    {
+      description: 'GitHub Actions: group non-major updates',
+      matchManagers: ['github-actions'],
+      matchUpdateTypes: ['minor', 'patch', 'pin', 'digest'],
+      groupName: 'github-actions non-major',
+      semanticCommitType: 'ci',
+      semanticCommitScope: 'deps',
+    },
+    {
+      description: 'GitHub Actions: majors get their own PR for review',
+      matchManagers: ['github-actions'],
+      matchUpdateTypes: ['major'],
+      groupName: null,
+      semanticCommitType: 'ci',
+      semanticCommitScope: 'deps',
+    },
+    {
+      description: 'Conan (C++) packages: group patch updates; minor and major get their own PR because they can change ABI or behaviour',
+      matchManagers: ['conan'],
+      matchUpdateTypes: ['patch'],
+      groupName: 'conan patch updates',
+      groupSlug: 'conan-patch',
+    },
+    {
+      // openssl, libcurl, libnghttp2 and libpcap are security-relevant and are
+      // linked into the shipped binary; keep their bumps individually visible.
+      // A Conan dependency's package name carries its version
+      // (openssl/<version>@_/_), so Conan rules match the dependency name.
+      description: 'Conan: never group the network and TLS libraries',
+      matchManagers: ['conan'],
+      matchDepNames: ['openssl', 'libcurl', 'libnghttp2', 'libpcap'],
+      groupName: null,
+    },
+    {
+      // For https://center2.conan.io/ exactly, Renovate reads the versions from
+      // conan-center-index's config.yml, which drops older versions ConanCenter
+      // still serves (a pin on one gets no updates) and lists new ones before it
+      // serves them. Named with its port, the same server is asked through its
+      // search API, which lists what it serves.
+      description: 'Conan: look versions up on ConanCenter itself',
+      matchDatasources: ['conan'],
+      registryUrls: ['https://center2.conan.io:443'],
+    },
+    {
+      // The conan datasource has no release dates, and the org's 7-day window
+      // holds an update without one for good, so no Conan PR would open by itself.
+      description: 'Conan: no stability window, as there are no release dates',
+      matchDatasources: ['conan'],
+      minimumReleaseAge: '0 days',
+    },
+    {
+      // The conan versioning misorders these and offers an older date as an update.
+      description: 'Conan: compare cci.<date> versions by date',
+      matchDatasources: ['conan'],
+      matchCurrentValue: '/^cci\\.\\d{8}$/',
+      versioning: 'regex:^cci\\.(?<major>\\d{4})(?<minor>\\d{2})(?<patch>\\d{2})$',
+    },
+    {
+      // openssl stays on its LTS line, 3.5, as a newer minor line can lose
+      // support first (3.6 has). Its patches get their own update instead of
+      // coming with the next minor, and a minor update waits on the Dependency
+      // Dashboard until someone approves it there.
+      description: 'Conan: openssl patches update on their own',
+      matchDatasources: ['conan'],
+      matchDepNames: ['openssl'],
+      separateMinorPatch: true,
+    },
+    {
+      description: 'Conan: openssl minors wait for approval',
+      matchDatasources: ['conan'],
+      matchDepNames: ['openssl'],
+      matchUpdateTypes: ['minor'],
+      dependencyDashboardApproval: true,
+    },
+    {
+      // libcurl and, on Linux, sentry-crashpad require openssl below 4, and
+      // opentelemetry-cpp requires protobuf below 7, so a PR for their next major
+      // would not resolve. It waits on the Dependency Dashboard until someone
+      // approves it there.
+      description: 'Conan: openssl and protobuf majors wait for approval',
+      matchDatasources: ['conan'],
+      matchDepNames: ['openssl', 'protobuf'],
+      matchUpdateTypes: ['major'],
+      dependencyDashboardApproval: true,
+    },
+    {
+      description: 'Group non-major Go module updates for the helper module under golang/',
+      matchManagers: ['gomod'],
+      matchUpdateTypes: ['minor', 'patch', 'pin', 'digest'],
+      groupName: 'non-major Go dependencies',
+      groupSlug: 'non-major-go',
+    },
+    {
+      description: 'Group non-major Docker updates (build images and Dockerfiles)',
+      matchManagers: ['dockerfile', 'docker-compose'],
+      matchUpdateTypes: ['minor', 'patch', 'pin', 'digest'],
+      groupName: 'non-major Docker dependencies',
+      groupSlug: 'non-major-docker',
+    },
+    {
+      description: 'Major updates: one PR per package',
+      matchUpdateTypes: ['major'],
+      groupName: null,
+    },
+    {
+      // Elastic supports Kibana with an Elasticsearch of the same version. After
+      // the rules above, so that majors are grouped too.
+      description: 'Elastic example: Elasticsearch and Kibana in one PR',
+      matchManagers: ['docker-compose'],
+      matchDepNames: ['elasticsearch', 'kibana'],
+      groupName: 'Elastic example',
+      groupSlug: 'elastic-example',
+    },
+  ],
+  vulnerabilityAlerts: {
+    labels: ['security'],
+    minimumReleaseAge: null,
+  },
+}

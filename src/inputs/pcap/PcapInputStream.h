@@ -73,6 +73,13 @@ public:
     {
     }
 
+    // The handlers' callbacks capture the packet time of the delivery they were made for. Each delivery replaces the
+    // callback before receive_tcp_data, or every message on a side would carry the time of that side's first delivery.
+    void set_got_msg(got_msg_cb got_data_handler)
+    {
+        _got_msg = std::move(got_data_handler);
+    }
+
     // called from pcpp::TcpReassembly callback, matches types
     virtual void receive_tcp_data(const uint8_t *data, size_t len) = 0;
 };
@@ -80,6 +87,9 @@ public:
 struct TcpFlowData {
 
     std::unique_ptr<TcpSessionData> sessionData[2];
+    // each side's direction, from the packet that delivered its first data: PcapPlusPlus can release a side's later data
+    // while it processes a packet from the other side, whose direction is that side's
+    PacketDirection direction[2]{PacketDirection::unknown, PacketDirection::unknown};
     pcpp::ProtocolType l3Type;
     uint16_t port;
 
@@ -89,6 +99,20 @@ struct TcpFlowData {
         (isIPv4) ? l3Type = pcpp::IPv4 : l3Type = pcpp::IPv6;
     }
 };
+
+// The time of a TCP connection's latest packet. PcapPlusPlus leaves endTime zero on the packet that opens a connection,
+// whose time is startTime, and moves it forward from the next packet on.
+inline timeval tcp_latest_packet_time(const pcpp::ConnectionData &connection)
+{
+    const timeval &end = connection.endTime;
+    const timeval &start = connection.startTime;
+    bool end_is_later = end.tv_sec > start.tv_sec || (end.tv_sec == start.tv_sec && end.tv_usec >= start.tv_usec);
+    return end_is_later ? end : start;
+}
+
+// Adds the IP and TCP layers of a packet sent by one side of a connection. Side 0 sent the connection's first packet,
+// from srcIP.
+void add_tcp_side_layers(pcpp::Packet &packet, const pcpp::ConnectionData &connection, int8_t side);
 
 class PcapInputStream : public visor::InputStream
 {
@@ -105,6 +129,8 @@ private:
     lib::utils::IPv4subnetList _hostIPv4;
     lib::utils::IPv6subnetList _hostIPv6;
     PacketDirection _packet_dir_cache{PacketDirection::unknown};
+    // the packet the TCP reassembly is processing, if any
+    pcpp::Packet *_tcp_packet{nullptr};
 
     PcapSource _cur_pcap_source{PcapSource::unknown};
 
@@ -137,6 +163,8 @@ protected:
     void _open_pcap(const std::string &fileName, const std::string &bpfFilter);
     void _open_libpcap_iface(const std::string &bpfFilter = "");
     void _get_hosts_from_libpcap_iface();
+    PacketDirection _get_direction(const pcpp::IPAddress &src, const pcpp::IPAddress &dst);
+    PacketDirection _tcp_data_direction(int8_t side, const pcpp::ConnectionData &connection);
     void _generate_mock_traffic();
     std::string _get_interface_list() const;
 

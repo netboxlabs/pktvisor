@@ -5,14 +5,14 @@
 #pragma once
 
 #include "AbstractMetricsManager.h"
+#include "PrometheusSerializer.h"
+#include "DnstapInputStream.h"
 #include "GeoDB.h"
 #include "MockInputStream.h"
 #include "PcapInputStream.h"
 #include "StreamHandler.h"
 #include "TransactionManager.h"
 #include "dns.h"
-#include "pb/dnstap.pb.h"
-#include <Corrade/Utility/Debug.h>
 #include <bitset>
 #include <limits>
 #include <string>
@@ -55,10 +55,21 @@ enum Protocol : uint64_t {
     DNSTAP_TCP = dnstap::SocketProtocol::TCP,
     DNSTAP_DOT = dnstap::SocketProtocol::DOT,
     DNSTAP_DOH = dnstap::SocketProtocol::DOH,
-    PCPP_TCP = pcpp::TCP,
-    PCPP_UDP = pcpp::UDP,
-    PCPP_UNKOWN = pcpp::UnknownProtocol
+    // PCPP values use explicit constants to avoid collisions with dnstap values (1-7)
+    // after pcaplusplus 24.09 renumbered pcpp::TCP=4, pcpp::UDP=5
+    PCPP_UNKOWN = 0x100,
+    PCPP_UDP = 0x101,
+    PCPP_TCP = 0x102,
 };
+
+inline Protocol pcpp_to_protocol(pcpp::ProtocolType t)
+{
+    if (t == pcpp::TCP)
+        return PCPP_TCP;
+    if (t == pcpp::UDP)
+        return PCPP_UDP;
+    return PCPP_UNKOWN;
+}
 
 class DnsMetricsBucket final : public visor::AbstractMetricsBucket
 {
@@ -198,7 +209,7 @@ public:
     // visor::AbstractMetricsBucket
     void specialized_merge(const AbstractMetricsBucket &other, Metric::Aggregate agg_operator) override;
     void to_json(json &j) const override;
-    void to_prometheus(std::stringstream &out, Metric::LabelMap add_labels = {}) const override;
+    void to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels = {}) const override;
     void to_opentelemetry(metrics::v1::ScopeMetrics &scope, timespec &start_ts, timespec &end_ts, Metric::LabelMap add_labels = {}) const override;
     void update_topn_metrics(size_t topn_count, uint64_t percentile_threshold) override
     {
@@ -416,6 +427,11 @@ public:
     ~DnsStreamHandler() = default;
 
     // visor::AbstractModule
+    std::vector<std::string> own_label_names() const override
+    {
+        return {"lat", "lon", "geo_loc", "asn", "ecs", "qname", "port", "qtype", "rcode"};
+    }
+
     std::string schema_key() const override
     {
         return DNS_SCHEMA;
