@@ -1,4 +1,4 @@
-FROM ubuntu:noble AS cppbuild
+FROM ubuntu:resolute AS cppbuild
 
 ENV BUILD_DEPS "g++ cmake make automake autoconf git pkgconf jq python3 libasan8 python3-pip python3-setuptools ca-certificates"
 
@@ -37,7 +37,7 @@ COPY --from=cppbuild /pktvisor-src/golang/pkg/client/version.go /src/pkg/client/
 # GOTOOLCHAIN=auto fetches the Go that go.mod asks for when the image's Go is older.
 RUN CGO_ENABLED=0 GOTOOLCHAIN=auto go build -o pktvisor-cli cmd/pktvisor-cli/main.go
 
-FROM ubuntu:noble AS runtime
+FROM ubuntu:resolute AS runtime
 
 ENV RUNTIME_DEPS "curl ca-certificates wget"
 

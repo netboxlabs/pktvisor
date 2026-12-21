@@ -1,4 +1,4 @@
-FROM ubuntu:noble
+FROM ubuntu:resolute
 
 ENV RUNTIME_DEPS "curl ca-certificates libasan8 wget gzip"
 
