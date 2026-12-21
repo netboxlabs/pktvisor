@@ -43,7 +43,7 @@ jobs:
     steps:
       - name: Install sccache from cache
         id: cache-sccache
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: bin/sccache
           key: sccache-v0.2.15
@@ -58,7 +58,7 @@ jobs:
 
       - name: Install compiler toolchain from cache
         id: cache-toolchain
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: toolchain
           key: toolchain-test-${{matrix.toolchain}}
@@ -73,7 +73,7 @@ jobs:
         run: pip install --no-cache-dir conan --force-reinstall
 
       - name: Restore sccache
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/sccache
           key: sccache-${{matrix.arch}}-${{github.head_ref||github.event.ref}}-${{github.run_id}}
@@ -125,7 +125,7 @@ jobs:
       # how packages are built but not their package_id, so a restored cache would
       # keep the old builds.
       - name: Setup Conan Cache
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{github.workspace}}/src/build/p/
           key: conan-v2-${{ runner.os }}-${{matrix.arch}}-${{ hashFiles('**/conanfile.py') }}
