@@ -17,7 +17,7 @@ services:
       - 'ES_JAVA_OPTS=-Xms512m -Xmx512m'
       - 'discovery.type=single-node'
   kibana:
-    image: kibana:7.17.29
+    image: kibana:9.5.7
     environment:
       - 'ELASTICSEARCH_HOSTS=http://elasticsearch:9200'
     ports:
