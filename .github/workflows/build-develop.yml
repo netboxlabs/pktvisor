@@ -392,7 +392,7 @@ jobs:
       - name: Build + push - pktvisor-prom-write
         env:
           PROM_IMAGE_NAME: netboxlabs/pktvisor-prom-write
-        working-directory: ${{github.workspace}}/centralized_collection/prometheus/docker-grafana-agent
+        working-directory: ${{github.workspace}}/centralized_collection/prometheus/docker-prometheus-agent
         run: |
           docker build . --file Dockerfile --build-arg PKTVISOR_TAG=${{ env.REF_TAG }} --tag ${{ env.PROM_IMAGE_NAME }}:${{ env.VERSION }} --tag ${{ env.PROM_IMAGE_NAME }}:${{ env.REF_TAG }}
           docker push -a ${{ env.PROM_IMAGE_NAME }}
