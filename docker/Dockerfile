@@ -41,11 +41,13 @@ FROM ubuntu:resolute AS runtime
 
 ENV RUNTIME_DEPS "curl ca-certificates wget"
 
+# The Ubuntu base image ships Canonical's Pebble outside any package. pktvisor
+# never runs it, and scanners flag the Go runtime it is built with.
 RUN \
     apt-get update && \
     apt-get upgrade --yes && \
     apt-get install --yes --no-install-recommends ${RUNTIME_DEPS} && \
-    rm -rf /var/lib/apt
+    rm -rf /var/lib/apt /usr/bin/pebble /var/lib/pebble
     
 #create dir and download geo db
 RUN mkdir /geo-db

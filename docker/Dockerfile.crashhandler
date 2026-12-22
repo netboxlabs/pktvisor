@@ -2,11 +2,13 @@ FROM ubuntu:resolute
 
 ENV RUNTIME_DEPS "curl ca-certificates libasan8 wget gzip"
 
+# The Ubuntu base image ships Canonical's Pebble outside any package. pktvisor
+# never runs it, and scanners flag the Go runtime it is built with.
 RUN \
     apt-get update && \
     apt-get upgrade --yes && \
     apt-get install --yes --no-install-recommends ${RUNTIME_DEPS} && \
-    rm -rf /var/lib/apt
+    rm -rf /var/lib/apt /usr/bin/pebble /var/lib/pebble
 
 # copy files
 COPY ./pktvisord /usr/local/sbin/pktvisord
