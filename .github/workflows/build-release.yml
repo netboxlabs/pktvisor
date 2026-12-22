@@ -4,16 +4,19 @@ name: Build-release
 # every build have passed:
 # - a draft GitHub release v<version>, with the amd64, arm64 and win64 zips attached;
 # - netboxlabs/pktvisor:<version> and :latest, each holding amd64 and arm64;
-# - netboxlabs/pktvisor:<version>-alpine and :latest-alpine, built by build_cross.yml.
+# - netboxlabs/pktvisor:<version>-alpine and :latest-alpine, built by build_cross.yml;
+# - netboxlabs/pktvisor-prom-write:<version> and :latest, each holding amd64 and arm64,
+#   built on top of the netboxlabs/pktvisor image of the same run.
 # The build jobs push images by digest only and upload no symbols, so nothing is
 # released until publish runs.
 # Publish the draft by hand once its notes are written, and only when:
 # - the Build-release run for the tip of master passed;
 # - there is one draft v<version>, it targets that commit, and it has the three zips;
-# - `docker buildx imagetools inspect` shows amd64 and arm64 for the four tags.
+# - `docker buildx imagetools inspect` shows amd64 and arm64 for the six tags.
 #
-# A pull request to master, or a manual run, builds the same binaries and images and
-# publishes nothing. A push or a pull request fails if v<version> is already published:
+# A pull request to master, or a manual run, builds the same binaries and images,
+# except the prom-write image, which needs the pushed pktvisor image, and publishes
+# nothing. A push or a pull request fails if v<version> is already published:
 # bump the version in CMakeLists.txt before merging to master again. The publish job
 # also refuses a commit that is no longer the tip of master, such as a re-run of an
 # older run.
@@ -41,6 +44,7 @@ env:
   CONAN_NON_INTERACTIVE: 1
   CONAN_REVISIONS_ENABLED: 1
   IMAGE_NAME: netboxlabs/pktvisor
+  PROM_WRITE_IMAGE: netboxlabs/pktvisor-prom-write
   # "true" only for a push to master: the one event that publishes.
   PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
 
@@ -359,6 +363,36 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # On the pktvisor image pushed above, by digest, since its tags only exist once
+      # publish runs. Pushed by digest only, like that image; the publish job tags it.
+      - name: Build the amd64 prom-write image
+        id: prom_write_build
+        if: env.PUBLISH == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: centralized_collection/prometheus/docker-prometheus-agent
+          platforms: linux/amd64
+          build-args: PKTVISOR_TAG=${{ needs.version.outputs.version }}@${{ steps.docker_build.outputs.digest }}
+          outputs: type=image,"name=${{ env.PROM_WRITE_IMAGE }}",push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export the prom-write digest
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.prom_write_build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests-prom-write
+          touch "/tmp/digests-prom-write/${DIGEST#sha256:}"
+
+      - name: Upload the prom-write digest
+        if: env.PUBLISH == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: digests-prom-write-amd64
+          path: /tmp/digests-prom-write/*
+          if-no-files-found: error
+          retention-days: 7
+
   package-arm64:
     needs: [ version ]
     runs-on: ubuntu-latest
@@ -479,6 +513,36 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # On the pktvisor image pushed above, by digest, since its tags only exist once
+      # publish runs. Pushed by digest only, like that image; the publish job tags it.
+      - name: Build the arm64 prom-write image
+        id: prom_write_build
+        if: env.PUBLISH == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: centralized_collection/prometheus/docker-prometheus-agent
+          platforms: linux/arm64
+          build-args: PKTVISOR_TAG=${{ needs.version.outputs.version }}@${{ steps.docker_build.outputs.digest }}
+          outputs: type=image,"name=${{ env.PROM_WRITE_IMAGE }}",push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export the prom-write digest
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.prom_write_build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests-prom-write
+          touch "/tmp/digests-prom-write/${DIGEST#sha256:}"
+
+      - name: Upload the prom-write digest
+        if: env.PUBLISH == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: digests-prom-write-arm64
+          path: /tmp/digests-prom-write/*
+          if-no-files-found: error
+          retention-days: 7
+
   alpine:
     needs: [ version ]
     uses: ./.github/workflows/build_cross.yml
@@ -526,6 +590,13 @@ jobs:
           pattern: digests-alpine-*
           merge-multiple: true
 
+      - name: Download the prom-write image digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: /tmp/digests/prom-write
+          pattern: digests-prom-write-*
+          merge-multiple: true
+
       # Everything is checked before the first write, so a missing zip or digest
       # changes neither the draft nor any image tag.
       - name: Check the zips and digests
@@ -534,8 +605,9 @@ jobs:
           ls -l dist/pktvisor-amd64.zip dist/pktvisor-arm64.zip dist/pktvisor-win64.zip
           release=(/tmp/digests/release/*)
           alpine=(/tmp/digests/alpine/*)
-          if [ "${#release[@]}" -ne 2 ] || [ "${#alpine[@]}" -ne 2 ]; then
-            echo "::error::expected 2 image digests and 2 Alpine image digests, found ${#release[@]} and ${#alpine[@]}"
+          prom_write=(/tmp/digests/prom-write/*)
+          if [ "${#release[@]}" -ne 2 ] || [ "${#alpine[@]}" -ne 2 ] || [ "${#prom_write[@]}" -ne 2 ]; then
+            echo "::error::expected 2 digests each for the image, the Alpine image and the prom-write image, found ${#release[@]}, ${#alpine[@]} and ${#prom_write[@]}"
             exit 1
           fi
 
@@ -597,22 +669,25 @@ jobs:
         run: |
           release=(/tmp/digests/release/*)
           alpine=(/tmp/digests/alpine/*)
-          # tag TAG TAG DIGEST_FILE DIGEST_FILE: tags the amd64 and arm64 digests as one image.
+          prom_write=(/tmp/digests/prom-write/*)
+          # tag IMAGE TAG TAG DIGEST_FILE DIGEST_FILE: tags the amd64 and arm64 digests as one image.
           tag() {
-            docker buildx imagetools create -t "$IMAGE_NAME:$1" -t "$IMAGE_NAME:$2" \
-              "$IMAGE_NAME@sha256:$(basename "$3")" "$IMAGE_NAME@sha256:$(basename "$4")"
+            docker buildx imagetools create -t "$1:$2" -t "$1:$3" \
+              "$1@sha256:$(basename "$4")" "$1@sha256:$(basename "$5")"
           }
-          tag "$VERSION" latest "${release[@]}"
-          tag "$VERSION-alpine" latest-alpine "${alpine[@]}"
+          tag "$IMAGE_NAME" "$VERSION" latest "${release[@]}"
+          tag "$IMAGE_NAME" "$VERSION-alpine" latest-alpine "${alpine[@]}"
+          tag "$PROM_WRITE_IMAGE" "$VERSION" latest "${prom_write[@]}"
 
       - name: Check every tag holds amd64 and arm64
         run: |
-          for tag in "$VERSION" latest "$VERSION-alpine" latest-alpine; do
-            platforms=$(docker buildx imagetools inspect --raw "$IMAGE_NAME:$tag" \
+          for image in "$IMAGE_NAME:$VERSION" "$IMAGE_NAME:latest" "$IMAGE_NAME:$VERSION-alpine" \
+              "$IMAGE_NAME:latest-alpine" "$PROM_WRITE_IMAGE:$VERSION" "$PROM_WRITE_IMAGE:latest"; do
+            platforms=$(docker buildx imagetools inspect --raw "$image" \
               | jq -r '[.manifests[].platform | select(.os != "unknown") | "\(.os)/\(.architecture)"] | sort | join(",")')
-            echo "$IMAGE_NAME:$tag: $platforms"
+            echo "$image: $platforms"
             if [ "$platforms" != "linux/amd64,linux/arm64" ]; then
-              echo "::error::$IMAGE_NAME:$tag holds $platforms, not linux/amd64 and linux/arm64"
+              echo "::error::$image holds $platforms, not linux/amd64 and linux/arm64"
               exit 1
             fi
           done
