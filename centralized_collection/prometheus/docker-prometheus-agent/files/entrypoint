@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+
+(
+  cat <<END
+global:
+  scrape_interval: 1m
+scrape_configs:
+  - job_name: prometheus_agent
+    static_configs:
+      - targets: ['127.0.0.1:20853']
+    # Send only remote-write and health metrics; the full set is several hundred series.
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: prometheus_(remote_storage|agent)_.+|prometheus_build_info|process_(cpu_seconds_total|resident_memory_bytes|start_time_seconds)
+        action: keep
+  - job_name: pktvisor
+    honor_timestamps: true
+    honor_labels: true
+    scrape_interval: 1m
+    scrape_timeout: 5s
+    metrics_path: /metrics
+    scheme: http
+    static_configs:
+      - targets:
+          - localhost:10853
+remote_write:
+  - url: $REMOTE_URL
+    basic_auth:
+      username: $USERNAME
+      password: $PASSWORD
+END
+) >/etc/agent/agent.yaml
+
+exec runsvdir /etc/service/

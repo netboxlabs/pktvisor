@@ -3,8 +3,8 @@
 This directory contains resources for building a docker container aiding centralized prometheus collection. It is
 published to Docker hub at https://hub.docker.com/r/netboxlabs/pktvisor-prom-write
 
-It combines pktvisord with the [Grafana Agent](https://github.com/grafana/agent) for collecting and sending metrics to
-Prometheus through
+It combines pktvisord with [Prometheus in agent mode](https://prometheus.io/docs/prometheus/latest/prometheus_agent/)
+for collecting and sending metrics to Prometheus through
 [remote write](https://prometheus.io/docs/operating/integrations/#remote-endpoints-and-storage), including to cloud
 providers like [Grafana Cloud](https://grafana.com/products/cloud/).
 

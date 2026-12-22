@@ -1,9 +1,9 @@
 ARG PKTVISOR_TAG=latest
-FROM grafana/agent:latest AS agent
+FROM prom/prometheus:v3.17.0 AS prometheus
 
 FROM netboxlabs/pktvisor:${PKTVISOR_TAG}
 
-COPY --from=agent /bin/grafana-agent /usr/local/bin/agent
+COPY --from=prometheus /bin/prometheus /usr/local/bin/prometheus
 
 RUN  apt-get update \
   && apt-get install -y runit \
@@ -13,7 +13,7 @@ RUN  apt-get update \
   && mkdir -p /etc/agent/data \
   && rm -rf /etc/service/*
 
-COPY files/run-grafana-agent.sh /etc/service/agent/run
+COPY files/run-prometheus-agent.sh /etc/service/agent/run
 COPY files/run-pktvisord.sh /etc/service/pktvisord/run
 COPY files/entrypoint /usr/local/bin/entrypoint
 
