@@ -74,7 +74,7 @@ jobs:
         run: sed "s#^SF:${GITHUB_WORKSPACE}/#SF:#" build/coverage.info > build/coverage-relative.info
 
       - name: Codecov
-        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6.0.2
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: build/coverage-relative.info
           # Upload this report and nothing else. By default the Codecov CLI also runs gcov on every
