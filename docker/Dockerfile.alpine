@@ -1,6 +1,8 @@
 FROM alpine:3.24
 
-RUN apk add --no-cache ca-certificates curl wget gzip
+# The alpine base image can lag behind the security fixes in its package repository.
+RUN apk upgrade --no-cache && \
+    apk add --no-cache ca-certificates curl wget gzip
 
 COPY ./pktvisord /usr/local/sbin/pktvisord
 COPY ./pktvisor-reader /usr/local/sbin/pktvisor-reader
