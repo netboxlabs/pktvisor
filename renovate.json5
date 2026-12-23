@@ -96,10 +96,10 @@
       dependencyDashboardApproval: true,
     },
     {
-      // libcurl and, on Linux, sentry-crashpad require openssl below 4, and
-      // opentelemetry-cpp requires protobuf below 7, so a PR for their next major
-      // would not resolve. It waits on the Dependency Dashboard until someone
-      // approves it there.
+      // libcurl and, on Linux, sentry-crashpad require openssl below 4, so an openssl
+      // major would not resolve. protobuf is forced past opentelemetry-cpp's range,
+      // so a protobuf major needs a full build check first. Both wait on the
+      // Dependency Dashboard until someone approves them there.
       description: 'Conan: openssl and protobuf majors wait for approval',
       matchDatasources: ['conan'],
       matchDepNames: ['openssl', 'protobuf'],
