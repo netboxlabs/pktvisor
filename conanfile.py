@@ -21,6 +21,7 @@ class Pktvisor(ConanFile):
             self.requires("npcap/1.86", force=True)
         self.requires("opentelemetry-cpp/1.26.0")
         self.requires("pcapplusplus/25.05")
+        # opentelemetry-cpp's recipe accepts protobuf below 7 only. Drop force once it accepts 7.
         self.requires("protobuf/7.36.2", force=True)
         self.requires("re2/20251105")
         self.requires("sigslot/1.2.3")
