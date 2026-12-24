@@ -21,7 +21,8 @@ class Pktvisor(ConanFile):
             self.requires("npcap/1.86", force=True)
         self.requires("opentelemetry-cpp/1.26.0")
         self.requires("pcapplusplus/25.05")
-        self.requires("protobuf/6.33.5")
+        # opentelemetry-cpp's recipe accepts protobuf below 7 only. Drop force once it accepts 7.
+        self.requires("protobuf/7.36.2", force=True)
         self.requires("re2/20251105")
         self.requires("sigslot/1.2.3")
         self.requires("spdlog/1.17.0")
@@ -44,7 +45,7 @@ class Pktvisor(ConanFile):
         self.options["cpp-httplib"].use_non_blocking_getaddrinfo = False
 
     def build_requirements(self):
-        self.tool_requires("protobuf/6.33.5")
+        self.tool_requires("protobuf/7.36.2")
 
     def layout(self):
         cmake_layout(self)

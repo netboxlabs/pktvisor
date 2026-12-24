@@ -229,7 +229,12 @@ public:
             if (callback && callback(*_resource) && !_stopping) {
                 if (auto body_size = _request.ByteSizeLong(); body_size > sizeof(_request)) {
                     auto body = std::make_unique<char[]>(body_size);
-                    _request.SerializeToArray(body.get(), body_size);
+                    if (!_request.SerializeToArray(body.get(), body_size)) {
+                        if (_logger) {
+                            _logger->warn("OpenTelemetry push to {} skipped: the metrics could not be serialised", _target);
+                        }
+                        return;
+                    }
                     report(_client->Post(path, body.get(), body_size, BIN_CONTENT_TYPE));
                 }
             }
