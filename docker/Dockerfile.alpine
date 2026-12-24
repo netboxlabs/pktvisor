@@ -1,4 +1,4 @@
-FROM alpine:3.24
+FROM alpine:3.25
 
 # The alpine base image can lag behind the security fixes in its package repository.
 RUN apk upgrade --no-cache && \
