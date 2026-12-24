@@ -20,8 +20,9 @@
 #ifndef REVERSE_PURGE_HASH_MAP_HPP_
 #define REVERSE_PURGE_HASH_MAP_HPP_
 
-#include <memory>
+#include <cstdint>
 #include <iterator>
+#include <memory>
 
 namespace datasketches {
 
@@ -61,6 +62,7 @@ public:
   uint32_t get_capacity() const;
   uint32_t get_num_active() const;
   const A& get_allocator() const;
+  const E& get_equal() const;
 
   class iterator;
   iterator begin() const;
