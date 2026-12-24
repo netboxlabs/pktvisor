@@ -29,7 +29,7 @@ class Pktvisor(ConanFile):
         self.requires("yaml-cpp/0.9.0")
         self.requires("robin-hood-hashing/3.11.5")
         self.requires("libcurl/8.24.0")
-        self.requires("libnghttp2/1.68.1")
+        self.requires("libnghttp2/1.72.0")
         if (
             "libc" not in self.settings.compiler.fields
             or self.settings.compiler.libc != "musl"
