@@ -87,8 +87,13 @@ void FlowInputStream::start()
 
 void FlowInputStream::_read_from_pcap_file()
 {
-    pcpp::IFileReaderDevice *reader = pcpp::IFileReaderDevice::getReader(config_get<std::string>("pcap_file"));
-    reader->open();
+    const auto pcap_file = config_get<std::string>("pcap_file");
+    pcpp::IFileReaderDevice *reader = pcpp::IFileReaderDevice::getReader(pcap_file);
+    if (!reader->open()) {
+        delete reader;
+        _running = false;
+        throw FlowException(fmt::format("cannot open pcap file \"{}\"", pcap_file));
+    }
 
     pcpp::RawPacket rawPacket;
 
