@@ -1,23 +1,29 @@
 #!/bin/bash
 
-# run pktvisor-reader ($1) and ensure it completes successfully. output is not checked (see unit tests instead)
-PKTVISORREADER=$1
-shift
-shift
+# Run pktvisor-reader ($1) with the arguments after "--", and check that it exits 0 and that
+# its stdout starts with a JSON object. The summary's values are not checked here (see the unit tests).
 
-if [ $# -eq 0 ]; then
-  echo "integration.sh: run pktvisor-reader binary in (1) using pktvisor-reader args in (2)"
+if [ $# -lt 3 ] || [ "$2" != "--" ]; then
+  echo "usage: integration.sh PKTVISOR_READER -- PKTVISOR_READER_ARGS..." >&2
   exit 1
 fi
+PKTVISORREADER=$1
+shift 2
 
-tmpfile=$(mktemp /tmp/pktvisor-ftest.XXXXXX)
-CMD="$PKTVISORREADER $@"
-echo "--- running: $CMD ---"
+tmpfile=$(mktemp "${TMPDIR:-/tmp}/pktvisor-ftest.XXXXXX") || exit 1
+trap 'rm -f "$tmpfile"' EXIT
+
+echo "--- running: $PKTVISORREADER $* ---"
+"$PKTVISORREADER" "$@" >"$tmpfile"
 status=$?
-if [[ $status -eq 0 ]]; then
-  echo "pktvisor-reader success"
-else
-  echo "pktvisor-reader failure"
-  rm $tmpfile
+if [ $status -ne 0 ]; then
+  echo "pktvisor-reader failure: exit status $status"
   exit $status
 fi
+if [ "$(head -c 1 "$tmpfile")" != "{" ]; then
+  echo "pktvisor-reader failure: stdout does not start with a JSON object. It starts with:"
+  head -c 200 "$tmpfile"
+  echo
+  exit 1
+fi
+echo "pktvisor-reader success"
