@@ -339,6 +339,16 @@ TEST_CASE("netflow pcap file", "[flow][netflow][file]")
     CHECK(j["module"]["config"]["pcap_file"] == "tests/fixtures/nf9.pcap");
 }
 
+TEST_CASE("flow pcap file that can't be opened fails to start", "[flow][file]")
+{
+    FlowInputStream stream{"flow-missing-file-test"};
+    stream.config_set("pcap_file", "tests/fixtures/does-not-exist.pcap");
+    stream.config_set("flow_type", "netflow");
+
+    CHECK_THROWS_MATCHES(stream.start(), FlowException, Catch::Matchers::Message("cannot open pcap file \"tests/fixtures/does-not-exist.pcap\""));
+    CHECK_FALSE(stream.running());
+}
+
 TEST_CASE("sflow udp socket", "[sflow][udp]")
 {
 

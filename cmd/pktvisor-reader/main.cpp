@@ -19,6 +19,7 @@
 #include "GeoDB.h"
 #include "handlers/dhcp/DhcpStreamHandler.h"
 #include "handlers/dns/v1/DnsStreamHandler.h"
+#include "handlers/flow/FlowStreamHandler.h"
 #include "handlers/net/v1/NetStreamHandler.h"
 #include "inputs/dnstap/DnstapInputStream.h"
 #include "inputs/flow/FlowInputStream.h"
@@ -31,8 +32,8 @@ static const char USAGE[] =
       pktvisor-reader (-h | --help)
       pktvisor-reader --version
 
-    Summarize a network (pcap, dnstap) file. The result will be written to stdout in JSON format, while console logs will be printed
-    to stderr.
+    Summarize a network file: a pcap, a dnstap file, or a pcap of sFlow or NetFlow/IPFIX packets (-i sflow or -i netflow).
+    The result will be written to stdout in JSON format, while console logs will be printed to stderr.
 
     Options:
       -i INPUT              Input type (pcap|dnstap|sflow|netflow). If not set, default is pcap input
@@ -190,8 +191,11 @@ int main(int argc, char *argv[])
             logger->flush();
         };
 
+        // flow input has its own handler; the net handler doesn't accept it
+        const bool flow_input = input_type == SFLOW || input_type == NETFLOW;
+
         handler::net::NetStreamHandler *net_handler{nullptr};
-        {
+        if (!flow_input) {
             auto handler_module = std::make_unique<handler::net::NetStreamHandler>("net", input_proxy, &window_config);
             handler_module->config_set("recorded_stream", true);
             handler_module->start();
@@ -199,6 +203,17 @@ int main(int argc, char *argv[])
             auto [handler, handler_mgr_lock] = registry.handler_manager()->module_get_locked("net");
             handler_mgr_lock.unlock();
             net_handler = dynamic_cast<handler::net::NetStreamHandler *>(handler);
+        }
+
+        handler::flow::FlowStreamHandler *flow_handler{nullptr};
+        if (flow_input) {
+            auto handler_module = std::make_unique<handler::flow::FlowStreamHandler>("flow", input_proxy, &window_config);
+            handler_module->config_set("recorded_stream", true);
+            handler_module->start();
+            registry.handler_manager()->module_add(std::move(handler_module));
+            auto [handler, handler_mgr_lock] = registry.handler_manager()->module_get_locked("flow");
+            handler_mgr_lock.unlock();
+            flow_handler = dynamic_cast<handler::flow::FlowStreamHandler *>(handler);
         }
 
         handler::dns::DnsStreamHandler *dns_handler{nullptr};
@@ -229,7 +244,12 @@ int main(int argc, char *argv[])
         json result;
         if (periods == 1) {
             // in summary mode we output a single summary of stats
-            net_handler->window_json(result["1m"], 0, false);
+            if (net_handler) {
+                net_handler->window_json(result["1m"], 0, false);
+            }
+            if (flow_handler) {
+                flow_handler->window_json(result["1m"], 0, false);
+            }
             if (dns_handler) {
                 dns_handler->window_json(result["1m"], 0, false);
             }
@@ -239,7 +259,12 @@ int main(int argc, char *argv[])
         } else {
             // otherwise, merge the max time window available
             auto key = fmt::format("{}m", periods);
-            net_handler->window_json(result[key], periods, true);
+            if (net_handler) {
+                net_handler->window_json(result[key], periods, true);
+            }
+            if (flow_handler) {
+                flow_handler->window_json(result[key], periods, true);
+            }
             if (dns_handler) {
                 dns_handler->window_json(result[key], periods, true);
             }

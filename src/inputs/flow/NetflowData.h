@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <netflow.h>
 #include <optional>
 #include <robin_hood.h>
@@ -31,6 +32,9 @@ struct NFSample {
     uint32_t time_nanosec{0};
     uint32_t flow_sequence{0};
     uint32_t source_id{0};
+
+    /* when read from a pcap file, the packet's capture time (0 when received live) */
+    time_t pcap_timestamp{0};
 
     /* The exporter's own network-layer (UDP sender) address, e.g.
      * "10.0.0.5". source_id (NetFlow Source ID / IPFIX Observation

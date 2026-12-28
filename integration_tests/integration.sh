@@ -1,14 +1,29 @@
 #!/bin/bash
 
-# Run pktvisor-reader ($1) with the arguments after "--", and check that it exits 0 and that
-# its stdout starts with a JSON object. The summary's values are not checked here (see the unit tests).
+# Run pktvisor-reader ($1) with the arguments after "--", and check that it exits 0, that its stdout
+# starts with a JSON object, and that its stdout contains the text of each --expect. The summary's
+# values are not checked here (see the unit tests).
 
-if [ $# -lt 3 ] || [ "$2" != "--" ]; then
-  echo "usage: integration.sh PKTVISOR_READER -- PKTVISOR_READER_ARGS..." >&2
+usage() {
+  echo "usage: integration.sh PKTVISOR_READER [--expect TEXT]... -- PKTVISOR_READER_ARGS..." >&2
   exit 1
-fi
+}
+
+[ $# -ge 1 ] || usage
 PKTVISORREADER=$1
-shift 2
+shift
+expects=()
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do
+  if [ "$1" = "--expect" ] && [ $# -ge 2 ] && [ -n "$2" ]; then
+    expects+=("$2")
+    shift 2
+  else
+    usage
+  fi
+done
+# "--" and at least one argument for pktvisor-reader
+[ $# -ge 2 ] || usage
+shift
 
 tmpfile=$(mktemp "${TMPDIR:-/tmp}/pktvisor-ftest.XXXXXX") || exit 1
 trap 'rm -f "$tmpfile"' EXIT
@@ -26,4 +41,10 @@ if [ "$(head -c 1 "$tmpfile")" != "{" ]; then
   echo
   exit 1
 fi
+for text in ${expects[@]+"${expects[@]}"}; do
+  if ! grep -qF -- "$text" "$tmpfile"; then
+    echo "pktvisor-reader failure: stdout does not contain: $text"
+    exit 1
+  fi
+done
 echo "pktvisor-reader success"

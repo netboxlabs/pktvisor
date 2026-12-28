@@ -88,7 +88,7 @@ public:
 
     size_t consumer_count() const override
     {
-        return policy_signal.slot_count() + heartbeat_signal.slot_count() + sflow_signal.slot_count() + netflow_signal.slot_count();
+        return policy_signal.slot_count() + heartbeat_signal.slot_count() + sflow_signal.slot_count() + netflow_signal.slot_count() + start_tstamp_signal.slot_count() + end_tstamp_signal.slot_count();
     }
 
     void sflow_cb(const SFSample &sflow, std::size_t size)
@@ -101,11 +101,23 @@ public:
         netflow_signal(srcip, netflow, size);
     }
 
+    // a pcap file's first and last capture times
+    void start_tstamp_cb(timespec stamp)
+    {
+        start_tstamp_signal(stamp);
+    }
+    void end_tstamp_cb(timespec stamp)
+    {
+        end_tstamp_signal(stamp);
+    }
+
     // handler functionality
     // IF THIS changes, see consumer_count()
     // note: these are mutable because consumer_count() calls slot_count() which is not const (unclear if it could/should be)
     mutable sigslot::signal<const SFSample &, std::size_t> sflow_signal;
     mutable sigslot::signal<const std::string &, const NFSample &, std::size_t> netflow_signal;
+    mutable sigslot::signal<timespec> start_tstamp_signal;
+    mutable sigslot::signal<timespec> end_tstamp_signal;
 };
 
 }
