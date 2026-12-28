@@ -170,6 +170,28 @@ TEST_CASE("sflow pcap file shifts periods on capture time", "[sflow][flow][file]
     CHECK(oldest->period_length() == 60);
 }
 
+TEST_CASE("netflow pcap file shifts periods on capture time, not export time", "[netflow][flow][file]")
+{
+    // nf9.pcap's packets are captured at 1508409869 (3), 1508409985 and 1508410217, and each carries an export
+    // time 20 s after its capture time; periods open at the capture times
+    FlowInputStream stream{"netflow-shift-test"};
+    stream.config_set("flow_type", "netflow");
+    stream.config_set("pcap_file", "tests/fixtures/nf9.pcap");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 5);
+    FlowStreamHandler flow_handler{"flow-shift-test", stream_proxy, &c};
+    read_flow_pcap_file(flow_handler, stream);
+
+    REQUIRE(flow_handler.metrics()->current_periods() == 3);
+    CHECK(flow_handler.metrics()->bucket(0)->start_tstamp().tv_sec == 1508410217);
+    CHECK(flow_handler.metrics()->bucket(0)->period_length() == 0);
+    CHECK(flow_handler.metrics()->bucket(1)->start_tstamp().tv_sec == 1508409985);
+    CHECK(flow_handler.metrics()->bucket(1)->period_length() == 232);
+    CHECK(flow_handler.metrics()->bucket(2)->start_tstamp().tv_sec == 1508409869);
+    CHECK(flow_handler.metrics()->bucket(2)->period_length() == 116);
+}
+
 TEST_CASE("Parse sflow with enrichment", "[sflow][flow]")
 {
     FlowInputStream stream{"sflow-test"};
