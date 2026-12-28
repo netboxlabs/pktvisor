@@ -12,11 +12,12 @@ macro(visor_pcap_int_test name)
             COMMAND ${INT_SH} ${PCAP_BINARY} -- ${HOST_VAR} --geo-city ${FIXTURE_DIR}/GeoIP2-City-Test.mmdb --geo-asn ${FIXTURE_DIR}/GeoIP2-ISP-Test.mmdb ${FIXTURE_DIR}/${name}.pcap)
 endmacro()
 
-# a pcap of flow packets; type is the reader's input type (sflow or netflow, which also reads IPFIX)
+# a pcap of flow packets; type is the reader's input type (sflow or netflow, which also reads IPFIX).
+# The reader summarizes flow input as one period, and each device in it has a records_flows count.
 macro(visor_flow_int_test type name)
     add_test(NAME ${type}_${name}
             WORKING_DIRECTORY ${WORKING_DIR}
-            COMMAND ${INT_SH} ${PCAP_BINARY} -- -i ${type} ${FIXTURE_DIR}/${name}.pcap)
+            COMMAND ${INT_SH} ${PCAP_BINARY} --expect "{\"1m\":{\"flow\":" --expect "\"records_flows\"" -- -i ${type} ${FIXTURE_DIR}/${name}.pcap)
 endmacro()
 
 visor_pcap_int_test(dns_ipv4_udp)
