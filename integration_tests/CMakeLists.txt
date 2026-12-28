@@ -1,6 +1,7 @@
 
 set(FIXTURE_DIR ${PROJECT_SOURCE_DIR}/src/tests/fixtures)
-set(HOST_VAR "-H 127.0.0.1/32")
+# a list, so the option and its value reach pktvisor-reader as two arguments
+set(HOST_VAR -H 127.0.0.1/32)
 set(PCAP_BINARY ${CMAKE_BINARY_DIR}/bin/pktvisor-reader)
 set(PKTD_BINARY ${CMAKE_BINARY_DIR}/bin/pktvisord)
 set(VISOR_DYNMODULE_DIR ${CMAKE_BINARY_DIR}/lib/)
