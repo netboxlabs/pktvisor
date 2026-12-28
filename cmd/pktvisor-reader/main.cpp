@@ -39,7 +39,6 @@ static const char USAGE[] =
       -i INPUT              Input type (pcap|dnstap|sflow|netflow). If not set, default is pcap input
       --max-deep-sample N   Never deep sample more than N% of streams (an int between 0 and 100) [default: 100]
       --periods P           Hold this many 60 second time periods of history in memory. Use 1 to summarize all data. [default: 5]
-                            Flow input (sflow, netflow) is always summarized as one period.
       -h --help             Show this screen
       --version             Show version
       -v                    Verbose log output
@@ -126,6 +125,10 @@ int main(int argc, char *argv[])
 
     long periods = args["--periods"].asLong();
 
+    visor::Config window_config;
+    window_config.config_set<uint64_t>("num_periods", periods);
+    window_config.config_set<uint64_t>("deep_sample_rate", sample_rate);
+
     auto input_type = PCAP;
     if (args["-i"]) {
         try {
@@ -138,18 +141,6 @@ int main(int argc, char *argv[])
             return -1;
         }
     }
-
-    // flow input has its own handler, and its windows follow processing time rather than capture
-    // time, so a file is summarized as one period
-    const bool flow_input = input_type == SFLOW || input_type == NETFLOW;
-    if (flow_input && periods != 1) {
-        logger->info("Flow input is summarized as one period; ignoring --periods {}", periods);
-        periods = 1;
-    }
-
-    visor::Config window_config;
-    window_config.config_set<uint64_t>("num_periods", periods);
-    window_config.config_set<uint64_t>("deep_sample_rate", sample_rate);
 
     try {
 
@@ -199,6 +190,9 @@ int main(int argc, char *argv[])
             input_stream->stop();
             logger->flush();
         };
+
+        // flow input has its own handler; the net handler doesn't accept it
+        const bool flow_input = input_type == SFLOW || input_type == NETFLOW;
 
         handler::net::NetStreamHandler *net_handler{nullptr};
         if (!flow_input) {
@@ -267,6 +261,9 @@ int main(int argc, char *argv[])
             auto key = fmt::format("{}m", periods);
             if (net_handler) {
                 net_handler->window_json(result[key], periods, true);
+            }
+            if (flow_handler) {
+                flow_handler->window_json(result[key], periods, true);
             }
             if (dns_handler) {
                 dns_handler->window_json(result[key], periods, true);

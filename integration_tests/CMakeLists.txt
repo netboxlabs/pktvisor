@@ -12,12 +12,13 @@ macro(visor_pcap_int_test name)
             COMMAND ${INT_SH} ${PCAP_BINARY} -- ${HOST_VAR} --geo-city ${FIXTURE_DIR}/GeoIP2-City-Test.mmdb --geo-asn ${FIXTURE_DIR}/GeoIP2-ISP-Test.mmdb ${FIXTURE_DIR}/${name}.pcap)
 endmacro()
 
-# a pcap of flow packets; type is the reader's input type (sflow or netflow, which also reads IPFIX).
-# The reader summarizes flow input as one period, and each device in it has a records_flows count.
-macro(visor_flow_int_test type name)
+# a pcap of flow packets; type is the reader's input type (sflow or netflow, which also reads IPFIX), and
+# window is the output's window key ("5m" for the default 5 periods). Any further arguments go to the reader.
+# Every flow capture tested has an interface with flows, so the output has a cardinality section.
+macro(visor_flow_int_test type name window)
     add_test(NAME ${type}_${name}
             WORKING_DIRECTORY ${WORKING_DIR}
-            COMMAND ${INT_SH} ${PCAP_BINARY} --expect "{\"1m\":{\"flow\":" --expect "\"records_flows\"" -- -i ${type} ${FIXTURE_DIR}/${name}.pcap)
+            COMMAND ${INT_SH} ${PCAP_BINARY} --expect "{\"${window}\":{\"flow\":" --expect "\"cardinality\"" -- -i ${type} ${ARGN} ${FIXTURE_DIR}/${name}.pcap)
 endmacro()
 
 visor_pcap_int_test(dns_ipv4_udp)
@@ -26,9 +27,9 @@ visor_pcap_int_test(dns_ipv6_udp)
 visor_pcap_int_test(dns_ipv6_tcp)
 visor_pcap_int_test(dhcp-flow)
 
-visor_flow_int_test(sflow ecmp)
-visor_flow_int_test(netflow nf9)
-visor_flow_int_test(netflow ipfix)
+visor_flow_int_test(sflow ecmp 5m)
+visor_flow_int_test(netflow nf9 1m --periods 1)
+visor_flow_int_test(netflow ipfix 5m)
 
 # this allows local, non-public integration tests (for example, on private pcap data)
 #add_test(NAME external-tests

@@ -14,7 +14,7 @@ PKTVISORREADER=$1
 shift
 expects=()
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do
-  if [ "$1" = "--expect" ] && [ $# -ge 2 ]; then
+  if [ "$1" = "--expect" ] && [ $# -ge 2 ] && [ -n "$2" ]; then
     expects+=("$2")
     shift 2
   else
