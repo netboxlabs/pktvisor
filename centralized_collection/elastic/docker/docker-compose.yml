@@ -12,7 +12,7 @@ services:
     volumes:
       - './config/telegraf-pop2.conf:/etc/telegraf/telegraf.conf:ro'
   elasticsearch:
-    image: elasticsearch:9.5.7
+    image: elasticsearch:9.6.0
     environment:
       - 'ES_JAVA_OPTS=-Xms512m -Xmx512m'
       - 'discovery.type=single-node'
@@ -22,7 +22,7 @@ services:
       # localhost or a trusted network only.
       - 'xpack.security.enabled=false'
   kibana:
-    image: kibana:9.5.7
+    image: kibana:9.6.0
     environment:
       - 'ELASTICSEARCH_HOSTS=http://elasticsearch:9200'
     ports:
