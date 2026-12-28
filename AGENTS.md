@@ -159,9 +159,12 @@ repo. Dependabot stays on for security alerts only.
   share one PR, majors included.
 - `openssl` stays on its LTS line, 3.5: its patches open as usual, and a minor
   or major update waits for approval on the Dependency Dashboard. Do not
-  approve a minor onto a line that is out of support, such as 3.6. `protobuf`
-  majors wait there too. Other recipes cap them (`openssl` below 4, `protobuf`
-  below 7), so their major PRs would not resolve until the recipes move.
+  approve a minor onto a line that is out of support, such as 3.6. libcurl's
+  and sentry-crashpad's recipes cap `openssl` below 4, so its major PRs would
+  not resolve until those recipes move. `protobuf` majors wait there too:
+  opentelemetry-cpp's recipe accepts protobuf below 7 only, so `conanfile.py`
+  forces it, and before approving a major check that opentelemetry-cpp still
+  builds against it.
 - The `go` line in `golang/go.mod` and the `golang` images update in separate
   PRs. The CLI builds set `GOTOOLCHAIN=auto`, so when `go.mod` is ahead they
   download the Go it names instead of failing.
