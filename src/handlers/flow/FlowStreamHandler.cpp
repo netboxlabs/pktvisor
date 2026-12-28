@@ -327,6 +327,8 @@ void FlowStreamHandler::start()
         _sflow_connection = _flow_proxy->sflow_signal.connect(&FlowStreamHandler::process_sflow_cb, this);
         _netflow_connection = _flow_proxy->netflow_signal.connect(&FlowStreamHandler::process_netflow_cb, this);
         _heartbeat_connection = _flow_proxy->heartbeat_signal.connect(&FlowStreamHandler::check_period_shift, this);
+        _start_tstamp_connection = _flow_proxy->start_tstamp_signal.connect(&FlowStreamHandler::set_start_tstamp, this);
+        _end_tstamp_connection = _flow_proxy->end_tstamp_signal.connect(&FlowStreamHandler::set_end_tstamp, this);
     }
 
     _running = true;
@@ -342,6 +344,8 @@ void FlowStreamHandler::stop()
         _sflow_connection.disconnect();
         _netflow_connection.disconnect();
         _heartbeat_connection.disconnect();
+        _start_tstamp_connection.disconnect();
+        _end_tstamp_connection.disconnect();
     }
 
     _running = false;
@@ -365,8 +369,13 @@ void FlowStreamHandler::set_end_tstamp(timespec stamp)
 void FlowStreamHandler::process_sflow_cb(const SFSample &payload, [[maybe_unused]] size_t rawSize)
 {
     timespec stamp{};
-    // use now()
-    std::timespec_get(&stamp, TIME_UTC);
+    if (payload.pcapTimestamp) {
+        // read from a pcap file: the capture time, which the period follows
+        stamp.tv_sec = payload.pcapTimestamp;
+    } else {
+        // use now()
+        std::timespec_get(&stamp, TIME_UTC);
+    }
 
     std::string agentId;
     if (payload.agent_addr.type == SFLADDRESSTYPE_IP_V4) {
@@ -458,7 +467,10 @@ void FlowStreamHandler::process_sflow_cb(const SFSample &payload, [[maybe_unused
 void FlowStreamHandler::process_netflow_cb(const std::string &senderIP, const NFSample &payload, [[maybe_unused]] size_t rawSize)
 {
     timespec stamp{};
-    if (payload.time_sec || payload.time_nanosec) {
+    if (payload.pcap_timestamp) {
+        // read from a pcap file: the capture time, which the period follows
+        stamp.tv_sec = payload.pcap_timestamp;
+    } else if (payload.time_sec || payload.time_nanosec) {
         stamp.tv_sec = payload.time_sec;
         stamp.tv_nsec = payload.time_nanosec;
     } else {

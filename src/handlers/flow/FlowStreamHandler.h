@@ -369,6 +369,8 @@ class FlowStreamHandler final : public visor::StreamMetricsHandler<FlowMetricsMa
     sigslot::connection _sflow_connection;
     sigslot::connection _netflow_connection;
     sigslot::connection _heartbeat_connection;
+    sigslot::connection _start_tstamp_connection;
+    sigslot::connection _end_tstamp_connection;
 
     lib::utils::IPv4subnetList _only_ipv4_list;
     lib::utils::IPv6subnetList _only_ipv6_list;

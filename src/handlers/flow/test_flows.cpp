@@ -103,6 +103,73 @@ TEST_CASE("Parse sflow stream", "[sflow][flow]")
     CHECK(j["devices"]["192.168.0.13"]["interfaces"]["52"]["top_in_ecn_packets"][0]["name"] == "ECT(0)");
 }
 
+namespace {
+// Reads pcap_file through a flow handler holding num_periods periods, as pktvisor-reader does
+void read_flow_pcap_file(FlowStreamHandler &flow_handler, FlowInputStream &stream)
+{
+    flow_handler.config_set("recorded_stream", true);
+    flow_handler.start();
+    stream.start();
+    stream.stop();
+    flow_handler.stop();
+}
+}
+
+TEST_CASE("sflow pcap file period is the capture's", "[sflow][flow][file]")
+{
+    // ecmp.pcap holds 600 s of sFlow, from 1426272354 to 1426272954
+    FlowInputStream stream{"sflow-period-test"};
+    stream.config_set("flow_type", "sflow");
+    stream.config_set("pcap_file", "tests/fixtures/ecmp.pcap");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-period-test", stream_proxy, &c};
+    read_flow_pcap_file(flow_handler, stream);
+
+    CHECK(flow_handler.metrics()->current_periods() == 1);
+    CHECK(flow_handler.metrics()->bucket(0)->start_tstamp().tv_sec == 1426272354);
+    CHECK(flow_handler.metrics()->bucket(0)->period_length() == 600);
+}
+
+TEST_CASE("netflow pcap file period is the capture's", "[netflow][flow][file]")
+{
+    // nf9.pcap holds 348 s of NetFlow v9, from 1508409869 to 1508410217
+    FlowInputStream stream{"netflow-period-test"};
+    stream.config_set("flow_type", "netflow");
+    stream.config_set("pcap_file", "tests/fixtures/nf9.pcap");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-period-test", stream_proxy, &c};
+    read_flow_pcap_file(flow_handler, stream);
+
+    CHECK(flow_handler.metrics()->current_periods() == 1);
+    CHECK(flow_handler.metrics()->bucket(0)->start_tstamp().tv_sec == 1508409869);
+    CHECK(flow_handler.metrics()->bucket(0)->period_length() == 348);
+}
+
+TEST_CASE("sflow pcap file shifts periods on capture time", "[sflow][flow][file]")
+{
+    // ecmp.pcap's 600 s fill every one of 5 periods; the live one ends with the capture
+    FlowInputStream stream{"sflow-shift-test"};
+    stream.config_set("flow_type", "sflow");
+    stream.config_set("pcap_file", "tests/fixtures/ecmp.pcap");
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 5);
+    FlowStreamHandler flow_handler{"flow-shift-test", stream_proxy, &c};
+    read_flow_pcap_file(flow_handler, stream);
+
+    CHECK(flow_handler.metrics()->current_periods() == 5);
+    auto live = flow_handler.metrics()->bucket(0);
+    CHECK(live->start_tstamp().tv_sec > 1426272954 - 60);
+    CHECK(live->end_tstamp().tv_sec == 1426272954);
+    CHECK(live->period_length() == 1426272954 - live->start_tstamp().tv_sec);
+    auto oldest = flow_handler.metrics()->bucket(4);
+    CHECK(oldest->period_length() == 60);
+}
+
 TEST_CASE("Parse sflow with enrichment", "[sflow][flow]")
 {
     FlowInputStream stream{"sflow-test"};

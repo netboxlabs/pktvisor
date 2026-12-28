@@ -99,7 +99,18 @@ void FlowInputStream::_read_from_pcap_file()
 
     datasketches::frequent_items_sketch<uint16_t> sketch(3);
 
+    // the handlers' periods follow the capture time, as they do for the pcap input
+    bool first_packet = true;
+    timespec last_tstamp{};
     while (reader->getNextPacket(rawPacket)) {
+        last_tstamp = rawPacket.getPacketTimeStamp();
+        if (first_packet) {
+            first_packet = false;
+            std::shared_lock lock(_input_mutex);
+            for (auto &proxy : _event_proxies) {
+                static_cast<FlowInputEventProxy *>(proxy.get())->start_tstamp_cb(last_tstamp);
+            }
+        }
         if (_flow_type == Type::SFLOW) {
             pcpp::Packet sflow_pkt(&rawPacket);
             if (sflow_pkt.isPacketOfType(pcpp::UDP)) {
@@ -107,6 +118,7 @@ void FlowInputStream::_read_from_pcap_file()
                 SFSample sample;
                 sample.rawSample = udpLayer->getLayerPayload();
                 sample.rawSampleLen = udpLayer->getLayerPayloadSize();
+                sample.pcapTimestamp = last_tstamp.tv_sec;
                 try {
                     read_sflow_datagram(&sample);
                     std::shared_lock lock(_input_mutex);
@@ -126,6 +138,7 @@ void FlowInputStream::_read_from_pcap_file()
                 NFSample sample;
                 sample.raw_sample = udpLayer->getLayerPayload();
                 sample.raw_sample_len = udpLayer->getLayerPayloadSize();
+                sample.pcap_timestamp = last_tstamp.tv_sec;
                 // Extract the exporter's address and port before parsing
                 // (not just for the callback below) -- process_netflow_packet
                 // uses them (plus this stream's own listener_id) as part of
@@ -149,6 +162,13 @@ void FlowInputStream::_read_from_pcap_file()
                     _logger->error("invalid netflow or ipfix packet");
                 }
             }
+        }
+    }
+
+    if (!first_packet) {
+        std::shared_lock lock(_input_mutex);
+        for (auto &proxy : _event_proxies) {
+            static_cast<FlowInputEventProxy *>(proxy.get())->end_tstamp_cb(last_tstamp);
         }
     }
 
