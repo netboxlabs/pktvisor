@@ -1,14 +1,15 @@
 name: Dependency Review
 
 # Fails a pull request that adds a dependency with a known vulnerability of
-# high or critical severity in runtime scope. Same action, pin and settings as
-# the organisation's standard dependency review, which lives in a private
-# repository that a public repository cannot call.
+# high or critical severity in runtime scope. A second job, license-review,
+# reports dependency licences outside an allow list and blocks nothing. Same
+# action, pin and settings as the organisation's standard dependency review,
+# which lives in a private repository that a public repository cannot call.
 #
-# It reads GitHub's dependency graph: the Go modules and the GitHub Actions in
-# this repository. It does not see the C/C++ packages that Conan installs.
+# Both read GitHub's dependency graph: the Go modules and the GitHub Actions in
+# this repository. They do not see the C/C++ packages that Conan installs.
 #
-# No path filter, so the check reports on every pull request.
+# No path filter, so the checks report on every pull request.
 
 on:
   pull_request:
@@ -32,3 +33,34 @@ jobs:
           license-check: false
           comment-summary-in-pr: on-failure
           retry-on-snapshot-warnings: true
+
+  # Report only: findings are warnings in the job summary. A job of its own,
+  # because warn-only would soften the vulnerability check too. The action
+  # still fails this job on a licence that is not a valid SPDX expression.
+  license-review:
+    name: License Review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: License Review
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-scopes: runtime
+          vulnerability-check: false
+          license-check: true
+          warn-only: true
+          # The action keeps one comment per pull request, so a comment from
+          # this job and one from Dependency Review would overwrite each other.
+          comment-summary-in-pr: never
+          retry-on-snapshot-warnings: true
+          # The list other NetBox Labs repositories use, until the
+          # organisation publishes one.
+          allow-licenses: >-
+            MIT, MIT-0, Apache-2.0,
+            BSD-2-Clause, BSD-3-Clause, BSD-3-Clause-Clear,
+            ISC, 0BSD, Unlicense, CC0-1.0, Zlib, BSL-1.0,
+            PostgreSQL, Python-2.0, MPL-2.0, Artistic-2.0,
+            CC-BY-4.0, EPL-2.0, BlueOak-1.0.0,
+            Unicode-DFS-2016, OpenSSL, WTFPL, NCSA

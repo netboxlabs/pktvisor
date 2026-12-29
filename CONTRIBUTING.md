@@ -63,6 +63,7 @@ skipped.
 | `Analyze (go)` | CodeQL (Go) | Scans the Go code with CodeQL. |
 | `CodeQL` | (code scanning) | Posted by GitHub once the analyses are uploaded. It lists the alerts the pull request adds. |
 | `Dependency Review` | Dependency Review | Looks for known vulnerabilities in the dependencies the pull request adds or changes. |
+| `License Review` | Dependency Review | Lists in its job summary the dependencies the pull request adds under a licence outside the workflow's allow list. It reports only: a listed licence does not fail it. |
 
 The CodeQL scans run the `security-extended` queries. A repository ruleset
 then checks the code scanning results of each pull request. It flags the pull
