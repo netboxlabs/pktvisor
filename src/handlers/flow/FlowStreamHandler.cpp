@@ -1712,8 +1712,13 @@ bool FlowMetricsManager::_see_exporter(const std::string &exporter)
     if (exporter.empty()) {
         return false;
     }
+    auto now = _exporter_clock();
+    // not left to the next window: with num_periods 1 there is none
+    if (now >= _next_forget) {
+        _forget_exporters(*live_bucket(), now);
+    }
     if (auto it = _seen_exporters.find(exporter); it != _seen_exporters.end()) {
-        it->second = _window;
+        it->second = now;
         return true;
     }
     if (!_named_exporters.count(exporter)) {
@@ -1722,21 +1727,36 @@ bool FlowMetricsManager::_see_exporter(const std::string &exporter)
         }
         ++_unnamed_seen;
     }
-    _seen_exporters.emplace(exporter, _window);
+    _seen_exporters.emplace(exporter, now);
     return true;
+}
+
+void FlowMetricsManager::_forget_exporters(FlowMetricsBucket &bucket, ExporterClock::time_point now)
+{
+    _next_forget = now + std::chrono::seconds(PERIOD_SEC);
+    for (auto it = _seen_exporters.begin(); it != _seen_exporters.end();) {
+        if (now - it->second < EXPORTER_MEMORY || _named_exporters.count(it->first)) {
+            ++it;
+            continue;
+        }
+        bucket.remove_exporter(it->first);
+        --_unnamed_seen;
+        it = _seen_exporters.erase(it);
+    }
 }
 
 void FlowMetricsManager::on_new_bucket(FlowMetricsBucket &bucket)
 {
-    ++_window;
-    for (auto it = _seen_exporters.begin(); it != _seen_exporters.end();) {
-        if (_window - it->second > EXPORTER_WINDOWS && !_named_exporters.count(it->first)) {
-            --_unnamed_seen;
-            it = _seen_exporters.erase(it);
-            continue;
-        }
-        bucket.add_exporter(it->first);
-        ++it;
+    // under the bucket lock, so that nothing is written from the bucket before it has the names of its devices
+    if (!_enrich_data.empty()) {
+        bucket.set_enrich_data(&_enrich_data);
+    }
+    if (_summary_data.type != IpSummary::None) {
+        bucket.set_summary_data(&_summary_data);
+    }
+    _forget_exporters(bucket, _exporter_clock());
+    for (const auto &exporter : _seen_exporters) {
+        bucket.add_exporter(exporter.first);
     }
 }
 }

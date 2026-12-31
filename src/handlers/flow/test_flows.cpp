@@ -4,6 +4,8 @@
 
 #include <catch2/otel_helpers.hpp>
 #include <opentelemetry/proto/metrics/v1/metrics.pb.h>
+#include <atomic>
+#include <chrono>
 #include <limits>
 #include <optional>
 #include <pcapplusplus/Packet.h>
@@ -11,6 +13,7 @@
 #include <pcapplusplus/UdpLayer.h>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <type_traits>
 #include <uv.h>
 #include <variant>
@@ -1914,9 +1917,30 @@ TEST_CASE("merged flow buckets add up their exporters' datagram counts", "[flow]
     CHECK(devices["192.0.2.2"]["datagrams_failed"]["malformed"] == 1);
 }
 
+namespace {
+// The clock the manager times its exporters by, which the test moves
+FlowMetricsManager::ExporterClock::time_point exporter_clock_now{};
+
+void use_exporter_clock(const FlowStreamHandler &handler)
+{
+    exporter_clock_now = FlowMetricsManager::ExporterClock::time_point{} + std::chrono::hours(1);
+    const_cast<FlowMetricsManager *>(handler.metrics())->set_exporter_clock([] { return exporter_clock_now; });
+}
+}
+
 TEST_CASE("the exporters a flow policy does not name are bounded, and forgotten after a day without a datagram", "[flow][datagrams]")
 {
-    DatagramHandler flow(2);
+    uint64_t num_periods{0};
+    SECTION("with windows that follow each other")
+    {
+        num_periods = 2;
+    }
+    SECTION("with one window that never ends")
+    {
+        num_periods = 1;
+    }
+    DatagramHandler flow(num_periods);
+    use_exporter_clock(*flow.handler);
     auto device_map = std::make_shared<visor::Configurable>();
     device_map->config_set<std::shared_ptr<visor::Configurable>>("192.0.2.1", device_with_sample_rate("router-a", std::nullopt));
     flow.handler->config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
@@ -1932,26 +1956,63 @@ TEST_CASE("the exporters a flow policy does not name are bounded, and forgotten 
     CHECK_FALSE(devices.contains(unnamed(FlowMetricsManager::MAX_UNNAMED_EXPORTERS)));
     CHECK(devices["router-a"]["datagrams_received"] == 1);
 
+    // with one window, this opens none
     timespec later{};
     std::timespec_get(&later, TIME_UTC);
     auto next_window = [&] {
         later.tv_sec += FlowMetricsManager::PERIOD_SEC;
         flow.handler->check_period_shift(later);
     };
-    next_window();
+    exporter_clock_now += std::chrono::minutes(1);
     flow.failed(unnamed(0), DecodeFailure::Malformed);
-    for (uint64_t window = 1; window < FlowMetricsManager::EXPORTER_WINDOWS; ++window) {
-        next_window();
-    }
-    // a day of windows after the one they sent in
-    CHECK(flow.devices().size() == FlowMetricsManager::MAX_UNNAMED_EXPORTERS + 1);
+    // the others have been quiet for a day less a second
+    exporter_clock_now += FlowMetricsManager::EXPORTER_MEMORY - std::chrono::minutes(1) - std::chrono::seconds(1);
     next_window();
+    flow.failed("198.51.100.1", DecodeFailure::Malformed);
+    CHECK(flow.devices().size() == FlowMetricsManager::MAX_UNNAMED_EXPORTERS + 1);
+    CHECK_FALSE(flow.devices().contains("198.51.100.1"));
+
+    // and now for a day: they are forgotten, which makes room for others
+    exporter_clock_now += std::chrono::seconds(FlowMetricsManager::PERIOD_SEC);
+    next_window();
+    flow.failed("198.51.100.1", DecodeFailure::Malformed);
     devices = flow.devices();
-    CHECK(devices.size() == 2);
+    CHECK(devices.size() == 3);
     CHECK(devices.contains(unnamed(0)));
     CHECK(devices.contains("router-a"));
+    CHECK(devices["198.51.100.1"]["datagrams_received"] == 1);
+}
 
-    // which makes room for others
-    flow.failed("198.51.100.1", DecodeFailure::Malformed);
-    CHECK(flow.devices().contains("198.51.100.1"));
+TEST_CASE("a window opens with the names of its devices", "[flow][datagrams]")
+{
+    // reads the live window all the while others open, as the API can. Before, a window got its names only after it could
+    // be read, and showed the exporters it opened with by their addresses until then
+    DatagramHandler flow(2);
+    auto device_map = std::make_shared<visor::Configurable>();
+    device_map->config_set<std::shared_ptr<visor::Configurable>>("192.0.2.1", device_with_sample_rate("router-a", std::nullopt));
+    flow.handler->config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
+    flow.handler->start();
+    flow.failed("192.0.2.1", DecodeFailure::Malformed);
+
+    std::atomic<bool> done{false};
+    std::atomic<size_t> reads{0}, by_address{0};
+    std::thread reader([&] {
+        while (!done) {
+            nlohmann::json j;
+            flow.handler->metrics()->window_single_json(j, "flow", 0);
+            ++reads;
+            if (!j["flow"].contains("devices") || !j["flow"]["devices"].contains("router-a") || j["flow"]["devices"].size() != 1) {
+                ++by_address;
+            }
+        }
+    });
+    timespec later{};
+    std::timespec_get(&later, TIME_UTC);
+    for (int window = 0; window < 5000 || reads < 100; ++window) {
+        later.tv_sec += FlowMetricsManager::PERIOD_SEC;
+        flow.handler->check_period_shift(later);
+    }
+    done = true;
+    reader.join();
+    CHECK(by_address == 0);
 }

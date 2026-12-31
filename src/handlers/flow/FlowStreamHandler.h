@@ -14,6 +14,7 @@
 #include "VisorLRUList.h"
 #include "utils.h"
 #include <array>
+#include <chrono>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -355,6 +356,11 @@ public:
             _exporters.try_emplace(exporter);
         }
     }
+    void remove_exporter(const std::string &exporter)
+    {
+        std::unique_lock lock(_mutex);
+        _exporters.erase(exporter);
+    }
     void process_interface(bool deep, FlowInterface *iface, const FlowData &flow, FlowCache &cache, FlowDirectionType type);
 };
 
@@ -364,11 +370,18 @@ class FlowMetricsManager final : public visor::AbstractMetricsManager<FlowMetric
     SummaryData _summary_data;
     FlowCache _cache;
 
-    // the exporters that have sent a datagram, each with the window it last sent one in. Every window gets their
-    // series, so that an exporter that stops sending reads 0 rather than nothing. Used, with _window, only on the
-    // thread that brings the input's events and heartbeats
-    std::unordered_map<std::string, uint64_t> _seen_exporters;
-    uint64_t _window{0};
+public:
+    using ExporterClock = std::chrono::steady_clock;
+
+private:
+    // the exporters that have sent a datagram, each with when it last did. Every window gets their series, so that an
+    // exporter that stops sending reads 0 rather than nothing. Used, with the members below, only on the thread that
+    // brings the input's events and heartbeats.
+    //
+    // The time is this host's, not the datagram's: a NetFlow datagram's is its exporter's clock
+    std::unordered_map<std::string, ExporterClock::time_point> _seen_exporters;
+    ExporterClock::time_point (*_exporter_clock)(){&ExporterClock::now};
+    ExporterClock::time_point _next_forget{};
     // the exporters the policy names: never forgotten, and not held to MAX_UNNAMED_EXPORTERS
     std::unordered_set<std::string> _named_exporters;
     size_t _unnamed_seen{0};
@@ -376,13 +389,15 @@ class FlowMetricsManager final : public visor::AbstractMetricsManager<FlowMetric
     // whether exporter's datagrams are counted. One with no name, an sFlow agent whose address is neither IPv4 nor IPv6,
     // has no device to count them for
     bool _see_exporter(const std::string &exporter);
+    // forgets the exporters quiet for EXPORTER_MEMORY, and takes them out of bucket
+    void _forget_exporters(FlowMetricsBucket &bucket, ExporterClock::time_point now);
     void on_new_bucket(FlowMetricsBucket &bucket) override;
 
 public:
     // The address a datagram claims to come from is easily forged, so the exporters the policy does not name are
     // bounded in number, and forgotten once they have sent nothing for a day
     static constexpr size_t MAX_UNNAMED_EXPORTERS = 5000;
-    static constexpr uint64_t EXPORTER_WINDOWS = 24 * 60 * 60 / PERIOD_SEC;
+    static constexpr std::chrono::hours EXPORTER_MEMORY{24};
 
     FlowMetricsManager(const Configurable *window_config)
         : visor::AbstractMetricsManager<FlowMetricsBucket>(window_config)
@@ -395,6 +410,12 @@ public:
         if (!_enrich_data.empty()) {
             live_bucket()->set_enrich_data(&_enrich_data);
         }
+    }
+
+    // for tests, before the handler starts
+    void set_exporter_clock(ExporterClock::time_point (*clock)())
+    {
+        _exporter_clock = clock;
     }
 
     // before the handler starts
@@ -417,16 +438,6 @@ public:
     }
     void process_flow(const FlowPacket &payload);
     void process_failed_datagram(timespec stamp, const FailedDatagram &datagram);
-
-    void on_period_shift([[maybe_unused]] timespec stamp, [[maybe_unused]] const FlowMetricsBucket *maybe_expiring_bucket) override
-    {
-        if (!_enrich_data.empty()) {
-            live_bucket()->set_enrich_data(&_enrich_data);
-        }
-        if (_summary_data.type != IpSummary::None) {
-            live_bucket()->set_summary_data(&_summary_data);
-        }
-    }
 };
 
 class FlowStreamHandler final : public visor::StreamMetricsHandler<FlowMetricsManager>
