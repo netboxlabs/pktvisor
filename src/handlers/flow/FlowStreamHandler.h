@@ -301,6 +301,8 @@ protected:
 
     // the name a device's series carry: device_map's, or its address
     std::string _device_name(const std::string &device_id) const;
+    // the exporters by the name their series carry: two addresses that device_map gives one name are one device
+    std::map<std::string, FlowExporter> _exporters_by_name() const;
     // calls write(counter, labels) with each counter of each exporter
     template <typename Write>
     void _write_exporters(const Metric::LabelMap &add_labels, Write write) const;
@@ -371,7 +373,8 @@ class FlowMetricsManager final : public visor::AbstractMetricsManager<FlowMetric
     std::unordered_set<std::string> _named_exporters;
     size_t _unnamed_seen{0};
 
-    // whether exporter's datagrams are counted
+    // whether exporter's datagrams are counted. One with no name, an sFlow agent whose address is neither IPv4 nor IPv6,
+    // has no device to count them for
     bool _see_exporter(const std::string &exporter);
     void on_new_bucket(FlowMetricsBucket &bucket) override;
 

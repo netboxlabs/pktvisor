@@ -823,6 +823,15 @@ void FlowMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, [[mayb
     }
 }
 
+std::map<std::string, FlowExporter> FlowMetricsBucket::_exporters_by_name() const
+{
+    std::map<std::string, FlowExporter> by_name;
+    for (const auto &[id, exporter] : _exporters) {
+        by_name[_device_name(id)] += exporter;
+    }
+    return by_name;
+}
+
 template <typename Write>
 void FlowMetricsBucket::_write_exporters(const Metric::LabelMap &add_labels, Write write) const
 {
@@ -834,9 +843,9 @@ void FlowMetricsBucket::_write_exporters(const Metric::LabelMap &add_labels, Wri
         counter += value;
         write(counter, labels);
     };
-    for (const auto &[id, exporter] : _exporters) {
+    for (const auto &[name, exporter] : _exporters_by_name()) {
         auto labels = add_labels;
-        labels["device"] = _device_name(id);
+        labels["device"] = name;
         write_value(received, exporter.received, labels);
         write_value(sets_without_template, exporter.sets_without_template, labels);
         for (size_t i = 0; i < exporter.failed.size(); ++i) {
@@ -1199,8 +1208,8 @@ void FlowMetricsBucket::to_json(json &j) const
     std::shared_lock r_lock(_mutex);
 
     if (group_enabled(group::FlowMetrics::Counters)) {
-        for (const auto &[id, exporter] : _exporters) {
-            auto &device = j["devices"][_device_name(id)];
+        for (const auto &[name, exporter] : _exporters_by_name()) {
+            auto &device = j["devices"][name];
             device["datagrams_received"] = exporter.received;
             device["sets_without_template"] = exporter.sets_without_template;
             for (size_t i = 0; i < exporter.failed.size(); ++i) {
@@ -1700,6 +1709,9 @@ void FlowMetricsManager::process_failed_datagram(timespec stamp, const FailedDat
 
 bool FlowMetricsManager::_see_exporter(const std::string &exporter)
 {
+    if (exporter.empty()) {
+        return false;
+    }
     if (auto it = _seen_exporters.find(exporter); it != _seen_exporters.end()) {
         it->second = _window;
         return true;

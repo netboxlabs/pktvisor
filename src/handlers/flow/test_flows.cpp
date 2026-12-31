@@ -1845,6 +1845,43 @@ TEST_CASE("only_device_interfaces leaves out the datagrams of the exporters it d
     CHECK_FALSE(devices.contains("192.0.2.4"));
 }
 
+TEST_CASE("two exporters that device_map gives one name are one device in the datagram counts", "[flow][datagrams][backends]")
+{
+    DatagramHandler flow;
+    auto device_map = std::make_shared<visor::Configurable>();
+    device_map->config_set<std::shared_ptr<visor::Configurable>>("192.0.2.1", device_with_sample_rate("router-a", std::nullopt));
+    device_map->config_set<std::shared_ptr<visor::Configurable>>("2001:db8::1", device_with_sample_rate("router-a", std::nullopt));
+    flow.handler->config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
+    flow.handler->start();
+    flow.decoded("192.0.2.1", 1);
+    flow.failed("2001:db8::1", DecodeFailure::Malformed, 2);
+
+    auto devices = flow.devices();
+    REQUIRE(devices.size() == 1);
+    CHECK(devices["router-a"]["datagrams_received"] == 2);
+    CHECK(devices["router-a"]["datagrams_failed"]["malformed"] == 1);
+    CHECK(devices["router-a"]["sets_without_template"] == 3);
+
+    visor::PrometheusSerializer ser;
+    flow.handler->metrics()->bucket(0)->to_prometheus(ser, {});
+    auto prometheus = ser.finalize();
+    auto series = std::string(R"(flow_datagrams_received{device="router-a"} )");
+    auto at = prometheus.find(series);
+    REQUIRE(at != std::string::npos);
+    CHECK(prometheus.compare(at, series.size() + 2, series + "2\n") == 0);
+    CHECK(prometheus.find(series, at + 1) == std::string::npos);
+}
+
+TEST_CASE("a datagram whose exporter has no name is not counted for a device", "[sflow][flow][datagrams]")
+{
+    DatagramHandler flow;
+    flow.handler->start();
+    flow.decoded("");
+    auto devices = flow.devices();
+    CHECK(devices[""]["records_flows"] == 1);
+    CHECK_FALSE(devices[""].contains("datagrams_received"));
+}
+
 TEST_CASE("the datagram counts are in the counters group", "[flow][datagrams]")
 {
     DatagramHandler flow;

@@ -31,7 +31,10 @@ window, and no `records_flows`.
 - **Policies that share an input.** Each counts the input's datagrams for itself, under its own filter.
 - **Limits.** Anyone can send a datagram that claims any source address. So of the devices that neither
   `only_device_interfaces` nor `device_map` lists, a policy counts the datagrams of the first 5000, and forgets one that
-  has sent nothing for 1440 windows, which is a day.
+  has sent nothing for 1440 windows, which is a day. The devices those two list are always counted, so list yours if
+  others can reach the port.
+- **Devices with one name.** Two addresses that `device_map` gives the same name, such as a router's IPv4 and IPv6
+  ones, are one device here: their counts are added up.
 
 ## Policy attributes
 
