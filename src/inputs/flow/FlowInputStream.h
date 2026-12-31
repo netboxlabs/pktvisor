@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "DecodeFailure.h"
 #include "InputStream.h"
 #ifdef __GNUC__
 #pragma GCC diagnostic push
@@ -33,6 +34,21 @@ namespace visor::input::flow {
 // address as IPv4 (192.0.2.1) and any other unchanged, so a device has one name however it reached the listener
 std::string unmapped_ip(const std::string &ip);
 
+// the address an sFlow datagram gives as its agent's, which names the device. Empty when it is neither IPv4 nor IPv6
+std::string sflow_agent_ip(const SFSample &sflow);
+
+// a datagram that could not be decoded, so that no flow of it reaches a handler
+struct FailedDatagram {
+    // the device that sent it, named as the device of a decoded datagram is. An sFlow datagram that fails before its
+    // agent address has been read is named by the address it came from
+    std::string exporter;
+    DecodeFailure failure;
+    // the data sets skipped before the failure because no template for them has arrived
+    uint32_t sets_without_template{0};
+    // when read from a pcap file, the packet's capture time (0 when received live)
+    time_t pcap_timestamp{0};
+};
+
 enum class Type {
     SFLOW,
     NETFLOW,
@@ -60,6 +76,9 @@ class FlowInputStream : public visor::InputStream
     void _read_from_pcap_file();
     void _create_frame_stream_udp_socket();
     void _close_unstarted_loop();
+    void _process_sflow(SFSample &sample, const std::string &sender, std::size_t size);
+    void _process_netflow(NFSample &sample, std::size_t size);
+    void _fail_datagram(const FailedDatagram &datagram);
 
 public:
     FlowInputStream(const std::string &name);
@@ -88,7 +107,7 @@ public:
 
     size_t consumer_count() const override
     {
-        return policy_signal.slot_count() + heartbeat_signal.slot_count() + sflow_signal.slot_count() + netflow_signal.slot_count() + start_tstamp_signal.slot_count() + end_tstamp_signal.slot_count();
+        return policy_signal.slot_count() + heartbeat_signal.slot_count() + sflow_signal.slot_count() + netflow_signal.slot_count() + failed_datagram_signal.slot_count() + start_tstamp_signal.slot_count() + end_tstamp_signal.slot_count();
     }
 
     void sflow_cb(const SFSample &sflow, std::size_t size)
@@ -99,6 +118,11 @@ public:
     void netflow_cb(const std::string &srcip, const NFSample &netflow, std::size_t size)
     {
         netflow_signal(srcip, netflow, size);
+    }
+
+    void failed_datagram_cb(const FailedDatagram &datagram)
+    {
+        failed_datagram_signal(datagram);
     }
 
     // a pcap file's first and last capture times
@@ -116,6 +140,7 @@ public:
     // note: these are mutable because consumer_count() calls slot_count() which is not const (unclear if it could/should be)
     mutable sigslot::signal<const SFSample &, std::size_t> sflow_signal;
     mutable sigslot::signal<const std::string &, const NFSample &, std::size_t> netflow_signal;
+    mutable sigslot::signal<const FailedDatagram &> failed_datagram_signal;
     mutable sigslot::signal<timespec> start_tstamp_signal;
     mutable sigslot::signal<timespec> end_tstamp_signal;
 };

@@ -1633,3 +1633,288 @@ TEST_CASE("topn_percentile_threshold does not hide sampling rates", "[netflow][f
     }
     CHECK(rates == std::set<std::string>{"100", "1000"});
 }
+
+namespace {
+// A flow handler on a proxy the test calls itself, as the flow input does for each datagram
+class DatagramHandler
+{
+public:
+    explicit DatagramHandler(uint64_t num_periods = 1)
+    {
+        _config.config_set("num_periods", num_periods);
+        _stream.config_set("flow_type", "netflow");
+        _proxy = static_cast<FlowInputEventProxy *>(_stream.add_event_proxy(_config));
+        handler = std::make_unique<FlowStreamHandler>("flow-datagrams", _proxy, &_config);
+    }
+    ~DatagramHandler()
+    {
+        handler->stop();
+    }
+    void decoded(const std::string &exporter, uint32_t sets_without_template = 0)
+    {
+        auto sample = netflow_sample(1);
+        sample.sets_without_template = sets_without_template;
+        _proxy->netflow_cb(exporter, sample, 0);
+    }
+    void failed(const std::string &exporter, DecodeFailure failure, uint32_t sets_without_template = 0)
+    {
+        _proxy->failed_datagram_cb({exporter, failure, sets_without_template, 0});
+    }
+    // the devices of a window: 0 is the live one
+    nlohmann::json devices(uint64_t period = 0) const
+    {
+        nlohmann::json j;
+        handler->metrics()->bucket(period)->to_json(j);
+        return j.contains("devices") ? j["devices"] : nlohmann::json::object();
+    }
+
+    std::unique_ptr<FlowStreamHandler> handler;
+
+private:
+    visor::Config _config;
+    FlowInputStream _stream{"flow-datagrams-stream"};
+    FlowInputEventProxy *_proxy{nullptr};
+};
+
+// Reads a capture as flow_type and gives the devices of the one window
+nlohmann::json devices_of_capture(const std::string &capture, const std::string &flow_type)
+{
+    FlowInputStream stream{"flow-datagrams-capture"};
+    stream.config_set("flow_type", flow_type);
+    stream.config_set("pcap_file", capture);
+    visor::Config c;
+    auto stream_proxy = stream.add_event_proxy(c);
+    c.config_set<uint64_t>("num_periods", 1);
+    FlowStreamHandler flow_handler{"flow-datagrams", stream_proxy, &c};
+    flow_handler.start();
+    stream.start();
+    stream.stop();
+    flow_handler.stop();
+    nlohmann::json j;
+    flow_handler.metrics()->bucket(0)->to_json(j);
+    return j["devices"];
+}
+
+std::shared_ptr<visor::Configurable> only_devices(const std::vector<std::string> &devices)
+{
+    auto list = std::make_shared<visor::Configurable>();
+    for (const auto &device : devices) {
+        list->config_set<visor::Configurable::StringList>(device, {"*"});
+    }
+    return list;
+}
+
+const nlohmann::json NO_FAILURES{{"truncated", 0}, {"unsupported_version", 0}, {"malformed", 0}};
+}
+
+TEST_CASE("an exporter sending sFlow the input decodes counts its datagrams and no failure", "[sflow][flow][datagrams]")
+{
+    auto devices = devices_of_capture("tests/fixtures/ecmp.pcap", "sflow");
+    REQUIRE(devices.contains("192.168.0.13"));
+    uint64_t received = 0;
+    for (const auto &device : devices) {
+        CHECK(device["datagrams_received"] > 0);
+        CHECK(device["datagrams_failed"] == NO_FAILURES);
+        CHECK(device["sets_without_template"] == 0);
+        received += device["datagrams_received"].get<uint64_t>();
+    }
+    // the datagrams in the capture, confirmed with wireshark
+    CHECK(received == 9279);
+}
+
+TEST_CASE("an exporter sending NetFlow to an sFlow input counts each datagram as failed", "[sflow][netflow][flow][datagrams]")
+{
+    auto devices = devices_of_capture("tests/fixtures/nf5.pcap", "sflow");
+    REQUIRE(devices.size() == 1);
+    auto device = devices["10.0.0.2"];
+    CHECK(device["datagrams_received"] > 0);
+    CHECK(device["datagrams_failed"]["unsupported_version"] == device["datagrams_received"]);
+    CHECK(device["datagrams_failed"]["truncated"] == 0);
+    CHECK(device["datagrams_failed"]["malformed"] == 0);
+    // no flow of it was read, so it has none of the flow metrics
+    CHECK_FALSE(device.contains("records_flows"));
+}
+
+TEST_CASE("an exporter's datagram counts are written with its device, and its failures by reason", "[flow][datagrams][backends]")
+{
+    DatagramHandler flow;
+    auto device_map = std::make_shared<visor::Configurable>();
+    device_map->config_set<std::shared_ptr<visor::Configurable>>("192.0.2.1", device_with_sample_rate("router-a", std::nullopt));
+    flow.handler->config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
+    flow.handler->start();
+    flow.decoded("192.0.2.1", 2);
+    flow.failed("192.0.2.1", DecodeFailure::Truncated, 1);
+    flow.failed("192.0.2.1", DecodeFailure::Malformed);
+    flow.failed("192.0.2.1", DecodeFailure::Malformed);
+    flow.failed("192.0.2.2", DecodeFailure::UnsupportedVersion);
+
+    visor::PrometheusSerializer ser;
+    flow.handler->metrics()->bucket(0)->to_prometheus(ser, {{"policy", "p"}});
+    auto prometheus = ser.finalize();
+    for (const auto &line : {
+             R"(flow_datagrams_received{device="router-a",policy="p"} 4)",
+             R"(flow_datagrams_failed{device="router-a",policy="p",reason="truncated"} 1)",
+             R"(flow_datagrams_failed{device="router-a",policy="p",reason="unsupported_version"} 0)",
+             R"(flow_datagrams_failed{device="router-a",policy="p",reason="malformed"} 2)",
+             R"(flow_sets_without_template{device="router-a",policy="p"} 3)",
+             R"(flow_datagrams_received{device="192.0.2.2",policy="p"} 1)",
+             R"(flow_datagrams_failed{device="192.0.2.2",policy="p",reason="unsupported_version"} 1)",
+             R"(flow_sets_without_template{device="192.0.2.2",policy="p"} 0)",
+         }) {
+        INFO(line);
+        CHECK(prometheus.find(std::string(line) + "\n") != std::string::npos);
+    }
+
+    opentelemetry::proto::metrics::v1::ScopeMetrics scope;
+    timespec start_ts{}, end_ts{};
+    flow.handler->metrics()->bucket(0)->to_opentelemetry(scope, start_ts, end_ts, {{"policy", "p"}});
+    std::map<std::string, int64_t> pushed;
+    for (const auto &metric : scope.metrics()) {
+        if (metric.name() != "flow_datagrams_received" && metric.name() != "flow_datagrams_failed" && metric.name() != "flow_sets_without_template") {
+            continue;
+        }
+        for (const auto &point : metric.gauge().data_points()) {
+            std::map<std::string, std::string> labels;
+            for (const auto &attribute : point.attributes()) {
+                labels[attribute.key()] = attribute.value().string_value();
+            }
+            CHECK(labels["policy"] == "p");
+            pushed[metric.name() + "/" + labels["device"] + "/" + labels["reason"]] = point.as_int();
+        }
+    }
+    CHECK(pushed == std::map<std::string, int64_t>{
+              {"flow_datagrams_received/router-a/", 4},
+              {"flow_datagrams_failed/router-a/truncated", 1},
+              {"flow_datagrams_failed/router-a/unsupported_version", 0},
+              {"flow_datagrams_failed/router-a/malformed", 2},
+              {"flow_sets_without_template/router-a/", 3},
+              {"flow_datagrams_received/192.0.2.2/", 1},
+              {"flow_datagrams_failed/192.0.2.2/truncated", 0},
+              {"flow_datagrams_failed/192.0.2.2/unsupported_version", 1},
+              {"flow_datagrams_failed/192.0.2.2/malformed", 0},
+              {"flow_sets_without_template/192.0.2.2/", 0},
+          });
+}
+
+TEST_CASE("an exporter that stops sending reads 0 datagrams in the windows after, and has no flow metrics there", "[flow][datagrams]")
+{
+    DatagramHandler flow(3);
+    flow.handler->start();
+    flow.decoded("192.0.2.1");
+    flow.failed("192.0.2.2", DecodeFailure::Malformed);
+
+    timespec later{};
+    std::timespec_get(&later, TIME_UTC);
+    for (int window = 0; window < 2; ++window) {
+        later.tv_sec += FlowMetricsManager::PERIOD_SEC;
+        flow.handler->check_period_shift(later);
+        REQUIRE(flow.handler->metrics()->current_periods() == static_cast<size_t>(window + 2));
+        auto devices = flow.devices();
+        REQUIRE(devices.size() == 2);
+        for (const auto &exporter : {"192.0.2.1", "192.0.2.2"}) {
+            CHECK(devices[exporter]["datagrams_received"] == 0);
+            CHECK(devices[exporter]["datagrams_failed"] == NO_FAILURES);
+            CHECK(devices[exporter]["sets_without_template"] == 0);
+            // dashboards find a quiet exporter by the last window that holds its records
+            CHECK_FALSE(devices[exporter].contains("records_flows"));
+        }
+    }
+    // the window they sent in keeps its counts
+    CHECK(flow.devices(2)["192.0.2.1"]["datagrams_received"] == 1);
+    CHECK(flow.devices(2)["192.0.2.2"]["datagrams_failed"]["malformed"] == 1);
+}
+
+TEST_CASE("only_device_interfaces leaves out the datagrams of the exporters it does not list", "[flow][filter][datagrams]")
+{
+    DatagramHandler flow;
+    // a listed exporter that has sent nothing has no series yet
+    flow.handler->config_set<std::shared_ptr<visor::Configurable>>("only_device_interfaces", only_devices({"192.0.2.1", "192.0.2.3"}));
+    flow.handler->start();
+    flow.decoded("192.0.2.1");
+    flow.failed("192.0.2.1", DecodeFailure::Malformed);
+    flow.decoded("192.0.2.2");
+    flow.failed("192.0.2.2", DecodeFailure::Malformed);
+    flow.failed("192.0.2.4", DecodeFailure::Malformed);
+
+    auto devices = flow.devices();
+    CHECK(devices["192.0.2.1"]["datagrams_received"] == 2);
+    CHECK(devices["192.0.2.1"]["datagrams_failed"]["malformed"] == 1);
+    CHECK(devices["192.0.2.2"]["records_filtered"] == 1);
+    CHECK_FALSE(devices["192.0.2.2"].contains("datagrams_received"));
+    CHECK_FALSE(devices.contains("192.0.2.3"));
+    CHECK_FALSE(devices.contains("192.0.2.4"));
+}
+
+TEST_CASE("the datagram counts are in the counters group", "[flow][datagrams]")
+{
+    DatagramHandler flow;
+    flow.handler->config_set<visor::Configurable::StringList>("disable", {"counters"});
+    flow.handler->start();
+    flow.decoded("192.0.2.1");
+    flow.failed("192.0.2.2", DecodeFailure::Malformed);
+
+    auto devices = flow.devices();
+    CHECK_FALSE(devices["192.0.2.1"].contains("datagrams_received"));
+    CHECK_FALSE(devices.contains("192.0.2.2"));
+}
+
+TEST_CASE("merged flow buckets add up their exporters' datagram counts", "[flow][datagrams]")
+{
+    DatagramHandler a, b;
+    a.handler->start();
+    b.handler->start();
+    a.decoded("192.0.2.1", 1);
+    b.failed("192.0.2.1", DecodeFailure::Truncated, 2);
+    b.failed("192.0.2.2", DecodeFailure::Malformed);
+
+    auto *target = const_cast<FlowMetricsBucket *>(a.handler->metrics()->bucket(0));
+    REQUIRE_NOTHROW(target->specialized_merge(*b.handler->metrics()->bucket(0), visor::Metric::Aggregate::DEFAULT));
+
+    auto devices = a.devices();
+    CHECK(devices["192.0.2.1"]["datagrams_received"] == 2);
+    CHECK(devices["192.0.2.1"]["datagrams_failed"]["truncated"] == 1);
+    CHECK(devices["192.0.2.1"]["sets_without_template"] == 3);
+    CHECK(devices["192.0.2.2"]["datagrams_failed"]["malformed"] == 1);
+}
+
+TEST_CASE("the exporters a flow policy does not name are bounded, and forgotten after a day without a datagram", "[flow][datagrams]")
+{
+    DatagramHandler flow(2);
+    auto device_map = std::make_shared<visor::Configurable>();
+    device_map->config_set<std::shared_ptr<visor::Configurable>>("192.0.2.1", device_with_sample_rate("router-a", std::nullopt));
+    flow.handler->config_set<std::shared_ptr<visor::Configurable>>("device_map", device_map);
+    flow.handler->start();
+
+    auto unnamed = [](size_t i) { return "10.0." + std::to_string(i / 256) + "." + std::to_string(i % 256); };
+    for (size_t i = 0; i <= FlowMetricsManager::MAX_UNNAMED_EXPORTERS; ++i) {
+        flow.failed(unnamed(i), DecodeFailure::Malformed);
+    }
+    flow.failed("192.0.2.1", DecodeFailure::Malformed);
+    auto devices = flow.devices();
+    CHECK(devices.size() == FlowMetricsManager::MAX_UNNAMED_EXPORTERS + 1);
+    CHECK_FALSE(devices.contains(unnamed(FlowMetricsManager::MAX_UNNAMED_EXPORTERS)));
+    CHECK(devices["router-a"]["datagrams_received"] == 1);
+
+    timespec later{};
+    std::timespec_get(&later, TIME_UTC);
+    auto next_window = [&] {
+        later.tv_sec += FlowMetricsManager::PERIOD_SEC;
+        flow.handler->check_period_shift(later);
+    };
+    next_window();
+    flow.failed(unnamed(0), DecodeFailure::Malformed);
+    for (uint64_t window = 1; window < FlowMetricsManager::EXPORTER_WINDOWS; ++window) {
+        next_window();
+    }
+    // a day of windows after the one they sent in
+    CHECK(flow.devices().size() == FlowMetricsManager::MAX_UNNAMED_EXPORTERS + 1);
+    next_window();
+    devices = flow.devices();
+    CHECK(devices.size() == 2);
+    CHECK(devices.contains(unnamed(0)));
+    CHECK(devices.contains("router-a"));
+
+    // which makes room for others
+    flow.failed("198.51.100.1", DecodeFailure::Malformed);
+    CHECK(flow.devices().contains("198.51.100.1"));
+}
