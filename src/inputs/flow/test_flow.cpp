@@ -1265,3 +1265,199 @@ TEST_CASE("NetFlow v9 and IPFIX byte and packet counts keep all 8 bytes", "[flow
     CHECK(sample.flows[0].flow_octets == octets);
     CHECK(sample.flows[0].flow_packets == packets);
 }
+
+TEST_CASE("a NetFlow or IPFIX datagram that is refused says why", "[flow][netflow][ipfix][datagrams]")
+{
+    Bytes datagram;
+    auto expected = DecodeFailure::Malformed;
+    auto v5 = netflow_v5_message(0, 2);
+    SECTION("no datagram at all")
+    {
+        expected = DecodeFailure::Truncated;
+    }
+    SECTION("sFlow v5, whose version is read as 0")
+    {
+        datagram = {0, 0, 0, 5, 0, 0, 0, 1};
+        expected = DecodeFailure::UnsupportedVersion;
+    }
+    SECTION("NetFlow v5 shorter than its header")
+    {
+        datagram = Bytes(v5.begin(), v5.begin() + 20);
+        expected = DecodeFailure::Truncated;
+    }
+    SECTION("NetFlow v5 shorter than its flows")
+    {
+        datagram = Bytes(v5.begin(), v5.end() - 1);
+        expected = DecodeFailure::Truncated;
+    }
+    SECTION("NetFlow v5 longer than its flows")
+    {
+        datagram = v5;
+        datagram.push_back(0);
+    }
+    SECTION("NetFlow v5 with more flows than a datagram holds")
+    {
+        datagram = v5;
+        datagram[2] = 0xff;
+    }
+    SECTION("NetFlow v9 that ends after its header, with a record declared")
+    {
+        datagram = netflow_v9_message(1, {});
+        expected = DecodeFailure::Truncated;
+    }
+    SECTION("NetFlow v9 with a flowset longer than what is left")
+    {
+        datagram = netflow_v9_message(1, {1, 0, 0, 8, 0, 0});
+        expected = DecodeFailure::Truncated;
+    }
+    SECTION("NetFlow v9 with a flowset header cut off")
+    {
+        datagram = netflow_v9_message(1, {1, 0, 0});
+        expected = DecodeFailure::Truncated;
+    }
+    SECTION("NetFlow v9 with a flowset shorter than its header")
+    {
+        datagram = netflow_v9_message(1, {1, 0, 0, 0});
+    }
+    SECTION("IPFIX shorter than its header")
+    {
+        datagram = {0, 10, 0, 0};
+        expected = DecodeFailure::Truncated;
+    }
+    SECTION("IPFIX with a set longer than what is left")
+    {
+        datagram = ipfix_message({1, 0, 0, 8, 0, 0});
+        expected = DecodeFailure::Truncated;
+    }
+    SECTION("IPFIX with a set shorter than its header")
+    {
+        datagram = ipfix_message({1, 0, 0, 0});
+    }
+    SECTION("IPFIX with a data set that does not follow its template")
+    {
+        datagram = ipfix_message(concatenate({flow_set(2, template_record(256, {{DATA_LINK_FRAME_SECTION, VARIABLE_LENGTH}})), flow_set(256, {9, 1})}));
+    }
+    NFSample sample;
+    REQUIRE_FALSE(decode_datagram(datagram, "netflow-refused", sample));
+    CHECK(sample.failure == expected);
+}
+
+TEST_CASE("a NetFlow v9 or IPFIX data set is counted as skipped until its template arrives", "[flow][netflow][ipfix][datagrams]")
+{
+    Bytes template_datagram, data_datagram;
+    auto template_body = template_record(256, {{SOURCE_IPV4_ADDRESS, 4}});
+    auto data_set = flow_set(256, {192, 0, 2, 1});
+    std::string listener;
+    SECTION("NetFlow v9")
+    {
+        listener = "netflow-v9-late-template";
+        template_datagram = netflow_v9_message(1, flow_set(0, template_body));
+        data_datagram = netflow_v9_message(2, concatenate({data_set, data_set}));
+    }
+    SECTION("IPFIX")
+    {
+        listener = "ipfix-late-template";
+        template_datagram = ipfix_message(flow_set(2, template_body));
+        data_datagram = ipfix_message(concatenate({data_set, data_set}));
+    }
+    NFSample before, with_template, after;
+    // skipped, and not a failure
+    CHECK(decode_datagram(data_datagram, listener, before));
+    CHECK(before.sets_without_template == 2);
+    CHECK(before.flows.empty());
+    CHECK(decode_datagram(template_datagram, listener, with_template));
+    CHECK(with_template.sets_without_template == 0);
+    CHECK(decode_datagram(data_datagram, listener, after));
+    CHECK(after.sets_without_template == 0);
+    CHECK(after.flows.size() == 2);
+}
+
+TEST_CASE("a flow input reports each datagram it refuses, with its exporter and why", "[flow][sflow][netflow][udp][datagrams]")
+{
+    std::string flow_type;
+    uint64_t port{0};
+    std::vector<Bytes> datagrams;
+    std::vector<std::pair<std::string, DecodeFailure>> expected;
+    // sFlow v5 from the agent 192.0.2.7 (sub-agent 0), up to its sequence number
+    const Bytes agent{0, 0, 0, 5, 0, 0, 0, 1, 192, 0, 2, 7, 0, 0, 0, 0};
+    SECTION("sFlow")
+    {
+        flow_type = "sflow";
+        port = 6352;
+        datagrams = {
+            // NetFlow v5
+            netflow_v5_message(0, 1),
+            // cut off in the agent address
+            Bytes(agent.begin(), agent.begin() + 8),
+            // cut off after it
+            agent,
+            // a flow sample whose data is not as long as it says
+            concatenate({agent, {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 4}, Bytes(32, 0)}),
+        };
+        expected = {
+            {"127.0.0.1", DecodeFailure::UnsupportedVersion},
+            {"127.0.0.1", DecodeFailure::Truncated},
+            {"192.0.2.7", DecodeFailure::Truncated},
+            {"192.0.2.7", DecodeFailure::Malformed},
+        };
+    }
+    SECTION("NetFlow")
+    {
+        flow_type = "netflow";
+        port = 6353;
+        datagrams = {
+            // sFlow
+            agent,
+            // a set skipped for want of a template, then a set that is cut off
+            netflow_v9_message(2, concatenate({flow_set(300, {1, 2, 3, 4}), {1, 0, 0, 8}})),
+        };
+        expected = {
+            {"127.0.0.1", DecodeFailure::UnsupportedVersion},
+            {"127.0.0.1", DecodeFailure::Truncated},
+        };
+    }
+
+    FlowInputStream stream{"flow-refused-udp-" + flow_type};
+    stream.config_set("flow_type", flow_type);
+    stream.config_set("bind", "127.0.0.1");
+    stream.config_set("port", port);
+    std::mutex failed_mutex;
+    std::condition_variable arrived;
+    std::vector<FailedDatagram> failed;
+    auto proxy = static_cast<FlowInputEventProxy *>(stream.add_event_proxy(visor::Configurable()));
+    CHECK(proxy->consumer_count() == 0);
+    proxy->failed_datagram_signal.connect([&](const FailedDatagram &datagram) {
+        {
+            std::lock_guard lock(failed_mutex);
+            failed.push_back(datagram);
+        }
+        arrived.notify_all();
+    });
+    CHECK(proxy->consumer_count() == 1);
+
+    sockaddr_in to{};
+    REQUIRE(uv_ip4_addr("127.0.0.1", static_cast<int>(port), &to) == 0);
+    REQUIRE_NOTHROW(stream.start());
+    for (const auto &datagram : datagrams) {
+        std::vector<char> bytes(datagram.begin(), datagram.end());
+        send_datagram(bytes, reinterpret_cast<const sockaddr &>(to));
+    }
+    {
+        std::unique_lock lock(failed_mutex);
+        CHECK(arrived.wait_for(lock, std::chrono::seconds(2), [&] { return failed.size() == expected.size(); }));
+    }
+    CHECK_NOTHROW(stream.stop());
+
+    nlohmann::json j;
+    stream.info_json(j);
+    CHECK(j["flow"]["packet_errors"] == expected.size());
+
+    std::lock_guard lock(failed_mutex);
+    REQUIRE(failed.size() == expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        INFO("datagram " << i);
+        CHECK(failed[i].exporter == expected[i].first);
+        CHECK(failed[i].failure == expected[i].second);
+    }
+    CHECK(failed.back().sets_without_template == (flow_type == "netflow" ? 1 : 0));
+}

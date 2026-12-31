@@ -110,6 +110,8 @@ struct SFSample {
     /* datagram fields */
     SFLAddress sourceIP;
     SFLAddress agent_addr;
+    /* agent_addr was read whole from the datagram */
+    bool agent_addr_read{false};
     uint32_t agentSubId{0};
     uint32_t datagramVersion{0};
     uint32_t sysUpTime{0};
@@ -1022,6 +1024,11 @@ static void readFlowSample(SFSample *sample, bool expanded)
     lengthCheck(sample, "flow_sample", sampleStart, sampleLength);
 }
 
+inline static bool sflow_version_supported(uint32_t version)
+{
+    return version == 2 || version == 4 || version == 5;
+}
+
 static void read_sflow_datagram(SFSample *sample)
 {
     sample->datap = reinterpret_cast<uint32_t *>(sample->rawSample);
@@ -1029,12 +1036,13 @@ static void read_sflow_datagram(SFSample *sample)
 
     sample->datagramVersion = getData32(sample);
 
-    if (sample->datagramVersion != 2 && sample->datagramVersion != 4 && sample->datagramVersion != 5) {
+    if (!sflow_version_supported(sample->datagramVersion)) {
         throw std::invalid_argument(fmt::format("version: {}. Only support sflow v2, v4 and v5", sample->datagramVersion));
     }
 
     /* get the agent address */
     getAddress(sample, &sample->agent_addr);
+    sample->agent_addr_read = true;
 
     /* version 5 has an agent sub-id as well */
     if (sample->datagramVersion >= 5) {

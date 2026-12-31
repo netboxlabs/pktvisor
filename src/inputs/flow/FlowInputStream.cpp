@@ -40,6 +40,28 @@ std::string unmapped_ip(const std::string &ip)
     return ip;
 }
 
+std::string sflow_agent_ip(const SFSample &sflow)
+{
+    if (sflow.agent_addr.type == SFLADDRESSTYPE_IP_V4) {
+        return pcpp::IPv4Address(sflow.agent_addr.address.ip_v4.addr).toString();
+    }
+    if (sflow.agent_addr.type == SFLADDRESSTYPE_IP_V6) {
+        return unmapped_ip(pcpp::IPv6Address(sflow.agent_addr.address.ip_v6.addr).toString());
+    }
+    return {};
+}
+
+static std::string packet_source_ip(const pcpp::Packet &packet)
+{
+    if (auto IP4layer = packet.getLayerOfType<pcpp::IPv4Layer>(); IP4layer) {
+        return IP4layer->getSrcIPv4Address().toString();
+    }
+    if (auto IP6layer = packet.getLayerOfType<pcpp::IPv6Layer>(); IP6layer) {
+        return IP6layer->getSrcIPv6Address().toString();
+    }
+    return {};
+}
+
 FlowInputStream::FlowInputStream(const std::string &name)
     : visor::InputStream(name)
     , _flow_type(Type::SFLOW)
@@ -119,17 +141,7 @@ void FlowInputStream::_read_from_pcap_file()
                 sample.rawSample = udpLayer->getLayerPayload();
                 sample.rawSampleLen = udpLayer->getLayerPayloadSize();
                 sample.pcapTimestamp = last_tstamp.tv_sec;
-                try {
-                    read_sflow_datagram(&sample);
-                    std::shared_lock lock(_input_mutex);
-                    for (auto &proxy : _event_proxies) {
-                        static_cast<FlowInputEventProxy *>(proxy.get())->sflow_cb(sample, rawPacket.getRawDataLen());
-                    }
-                } catch (const std::exception &e) {
-                    // counted as the UDP listener counts it
-                    ++_error_count;
-                    _logger->error(e.what());
-                }
+                _process_sflow(sample, packet_source_ip(sflow_pkt), rawPacket.getRawDataLen());
             }
         } else if (_flow_type == Type::NETFLOW) {
             pcpp::Packet netflow_pkt(&rawPacket);
@@ -145,22 +157,10 @@ void FlowInputStream::_read_from_pcap_file()
                 // the template-map key, so two different exporters replayed
                 // from the same pcap -- or through the same listener as
                 // another configured tap -- can't collide.
-                if (auto IP4layer = netflow_pkt.getLayerOfType<pcpp::IPv4Layer>(); IP4layer) {
-                    sample.exporter_ip = IP4layer->getSrcIPv4Address().toString();
-                } else if (auto IP6layer = netflow_pkt.getLayerOfType<pcpp::IPv6Layer>(); IP6layer) {
-                    sample.exporter_ip = IP6layer->getSrcIPv6Address().toString();
-                }
+                sample.exporter_ip = packet_source_ip(netflow_pkt);
                 sample.listener_id = _name;
                 sample.exporter_port = udpLayer->getSrcPort();
-                if (process_netflow_packet(&sample)) {
-                    std::shared_lock lock(_input_mutex);
-                    for (auto &proxy : _event_proxies) {
-                        static_cast<FlowInputEventProxy *>(proxy.get())->netflow_cb(sample.exporter_ip, sample, rawPacket.getRawDataLen());
-                    }
-                } else {
-                    ++_error_count;
-                    _logger->error("invalid netflow or ipfix packet");
-                }
+                _process_netflow(sample, rawPacket.getRawDataLen());
             }
         }
     }
@@ -174,6 +174,64 @@ void FlowInputStream::_read_from_pcap_file()
 
     reader->close();
     delete reader;
+}
+
+void FlowInputStream::_process_sflow(SFSample &sample, const std::string &sender, std::size_t size)
+{
+    std::optional<DecodeFailure> failure;
+    std::string error;
+    try {
+        read_sflow_datagram(&sample);
+    } catch (const std::out_of_range &e) {
+        // every read past the end of the datagram
+        failure = DecodeFailure::Truncated;
+        error = e.what();
+    } catch (const std::exception &e) {
+        failure = sflow_version_supported(sample.datagramVersion) ? DecodeFailure::Malformed : DecodeFailure::UnsupportedVersion;
+        error = e.what();
+    }
+    if (failure.has_value()) {
+        if (sample.pcapTimestamp) {
+            _logger->error(error);
+        }
+        auto exporter = sample.agent_addr_read ? sflow_agent_ip(sample) : std::string();
+        _fail_datagram({exporter.empty() ? sender : exporter, *failure, 0, sample.pcapTimestamp});
+        return;
+    }
+    try {
+        std::shared_lock lock(_input_mutex);
+        for (auto &proxy : _event_proxies) {
+            static_cast<FlowInputEventProxy *>(proxy.get())->sflow_cb(sample, size);
+        }
+    } catch (const std::exception &e) {
+        // a handler's error, not the exporter's: the datagram decoded
+        ++_error_count;
+        _logger->error("[{}] unable to process an sflow datagram: {}", _name, e.what());
+    }
+}
+
+void FlowInputStream::_process_netflow(NFSample &sample, std::size_t size)
+{
+    if (!process_netflow_packet(&sample)) {
+        if (sample.pcap_timestamp) {
+            _logger->error("invalid netflow or ipfix packet");
+        }
+        _fail_datagram({sample.exporter_ip, sample.failure, sample.sets_without_template, sample.pcap_timestamp});
+        return;
+    }
+    std::shared_lock lock(_input_mutex);
+    for (auto &proxy : _event_proxies) {
+        static_cast<FlowInputEventProxy *>(proxy.get())->netflow_cb(sample.exporter_ip, sample, size);
+    }
+}
+
+void FlowInputStream::_fail_datagram(const FailedDatagram &datagram)
+{
+    ++_error_count;
+    std::shared_lock lock(_input_mutex);
+    for (auto &proxy : _event_proxies) {
+        static_cast<FlowInputEventProxy *>(proxy.get())->failed_datagram_cb(datagram);
+    }
 }
 
 void FlowInputStream::_create_frame_stream_udp_socket()
@@ -264,15 +322,7 @@ void FlowInputStream::_create_frame_stream_udp_socket()
                 sample.sourceIP.type = SFLADDRESSTYPE_IP_V6;
                 std::memcpy(&sample.sourceIP.address.ip_v6.addr, &peer6, 16);
             }
-            try {
-                read_sflow_datagram(&sample);
-                std::shared_lock lock(_input_mutex);
-                for (auto &proxy : _event_proxies) {
-                    static_cast<FlowInputEventProxy *>(proxy.get())->sflow_cb(sample, event.length);
-                }
-            } catch (const std::exception &e) {
-                ++_error_count;
-            }
+            _process_sflow(sample, sender, event.length);
         });
     } else if (_flow_type == Type::NETFLOW) {
         _udp_server_h->on<uvw::udp_data_event>([this](const uvw::udp_data_event &event, uvw::udp_handle &) {
@@ -285,18 +335,10 @@ void FlowInputStream::_create_frame_stream_udp_socket()
             // taps in the same process (or two exporters behind the same
             // NAT'd address) can't collide in the process-global template
             // maps.
-            auto sender = unmapped_ip(event.sender.ip);
-            sample.exporter_ip = sender;
+            sample.exporter_ip = unmapped_ip(event.sender.ip);
             sample.listener_id = _name;
             sample.exporter_port = static_cast<uint16_t>(event.sender.port);
-            if (process_netflow_packet(&sample)) {
-                std::shared_lock lock(_input_mutex);
-                for (auto &proxy : _event_proxies) {
-                    static_cast<FlowInputEventProxy *>(proxy.get())->netflow_cb(sender, sample, event.length);
-                }
-            } else {
-                ++_error_count;
-            }
+            _process_netflow(sample, event.length);
         });
     }
 

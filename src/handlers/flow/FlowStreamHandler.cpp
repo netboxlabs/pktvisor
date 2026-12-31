@@ -202,6 +202,11 @@ void FlowStreamHandler::start()
         }
     }
 
+    std::unordered_set<std::string> named_exporters;
+    for (const auto &device : enrich_data) {
+        named_exporters.insert(device.first);
+    }
+
     if (!config_exists("enrichment") || config_get<bool>("enrichment")) {
         _metrics->set_enrich_data(std::move(enrich_data));
     }
@@ -291,6 +296,10 @@ void FlowStreamHandler::start()
         }
         _f_enabled.set(Filters::OnlyDeviceInterfaces);
     }
+    for (const auto &device : _device_interfaces_list) {
+        named_exporters.insert(device.first);
+    }
+    _metrics->set_named_exporters(std::move(named_exporters));
 
     if (config_exists("only_ports")) {
         _parse_ports(config_get<StringList>("only_ports"));
@@ -326,6 +335,7 @@ void FlowStreamHandler::start()
     if (_flow_proxy) {
         _sflow_connection = _flow_proxy->sflow_signal.connect(&FlowStreamHandler::process_sflow_cb, this);
         _netflow_connection = _flow_proxy->netflow_signal.connect(&FlowStreamHandler::process_netflow_cb, this);
+        _failed_datagram_connection = _flow_proxy->failed_datagram_signal.connect(&FlowStreamHandler::process_failed_datagram_cb, this);
         _heartbeat_connection = _flow_proxy->heartbeat_signal.connect(&FlowStreamHandler::check_period_shift, this);
         _start_tstamp_connection = _flow_proxy->start_tstamp_signal.connect(&FlowStreamHandler::set_start_tstamp, this);
         _end_tstamp_connection = _flow_proxy->end_tstamp_signal.connect(&FlowStreamHandler::set_end_tstamp, this);
@@ -343,6 +353,7 @@ void FlowStreamHandler::stop()
     if (_flow_proxy) {
         _sflow_connection.disconnect();
         _netflow_connection.disconnect();
+        _failed_datagram_connection.disconnect();
         _heartbeat_connection.disconnect();
         _start_tstamp_connection.disconnect();
         _end_tstamp_connection.disconnect();
@@ -377,27 +388,11 @@ void FlowStreamHandler::process_sflow_cb(const SFSample &payload, [[maybe_unused
         std::timespec_get(&stamp, TIME_UTC);
     }
 
-    std::string agentId;
-    if (payload.agent_addr.type == SFLADDRESSTYPE_IP_V4) {
-        agentId = pcpp::IPv4Address(payload.agent_addr.address.ip_v4.addr).toString();
-    } else if (payload.agent_addr.type == SFLADDRESSTYPE_IP_V6) {
-        agentId = visor::input::flow::unmapped_ip(pcpp::IPv6Address(payload.agent_addr.address.ip_v6.addr).toString());
-    }
+    FlowPacket packet(visor::input::flow::sflow_agent_ip(payload), stamp);
 
-    FlowPacket packet(agentId, stamp);
-
-    if (_f_enabled[Filters::OnlyDeviceInterfaces]) {
-        if (pcpp::IPv4Address::isValidIPv4Address(packet.device_id) && std::none_of(_device_interfaces_list.begin(), _device_interfaces_list.end(), [packet](const auto &item) {
-                return packet.device_id == item.first;
-            })) {
-            _metrics->process_filtered(stamp, payload.elements.size(), packet.device_id);
-            return;
-        } else if (pcpp::IPv6Address::isValidIPv6Address(packet.device_id) && std::none_of(_device_interfaces_list.begin(), _device_interfaces_list.end(), [packet](const auto &item) {
-                       return packet.device_id == item.first;
-                   })) {
-            _metrics->process_filtered(stamp, payload.elements.size(), packet.device_id);
-            return;
-        }
+    if (_device_filtered(packet.device_id)) {
+        _metrics->process_filtered(stamp, payload.elements.size(), packet.device_id);
+        return;
     }
 
     for (const auto &sample : payload.elements) {
@@ -478,19 +473,11 @@ void FlowStreamHandler::process_netflow_cb(const std::string &senderIP, const NF
         std::timespec_get(&stamp, TIME_UTC);
     }
     FlowPacket packet(senderIP, stamp);
+    packet.sets_without_template = payload.sets_without_template;
 
-    if (_f_enabled[Filters::OnlyDeviceInterfaces]) {
-        if (pcpp::IPv4Address::isValidIPv4Address(packet.device_id) && std::none_of(_device_interfaces_list.begin(), _device_interfaces_list.end(), [packet](const auto &item) {
-                return packet.device_id == item.first;
-            })) {
-            _metrics->process_filtered(stamp, payload.flows.size(), packet.device_id);
-            return;
-        } else if (pcpp::IPv6Address::isValidIPv6Address(packet.device_id) && std::none_of(_device_interfaces_list.begin(), _device_interfaces_list.end(), [packet](const auto &item) {
-                       return packet.device_id == item.first;
-                   })) {
-            _metrics->process_filtered(stamp, payload.flows.size(), packet.device_id);
-            return;
-        }
+    if (_device_filtered(packet.device_id)) {
+        _metrics->process_filtered(stamp, payload.flows.size(), packet.device_id);
+        return;
     }
 
     // device_map's sample_rate: for flows the exporter sent no rate for, or for every flow with sample_rate_override
@@ -545,6 +532,29 @@ void FlowStreamHandler::process_netflow_cb(const std::string &senderIP, const NF
     }
 
     _metrics->process_flow(packet);
+}
+
+void FlowStreamHandler::process_failed_datagram_cb(const FailedDatagram &datagram)
+{
+    if (_device_filtered(datagram.exporter)) {
+        return;
+    }
+    timespec stamp{};
+    if (datagram.pcap_timestamp) {
+        // read from a pcap file: the capture time, which the period follows
+        stamp.tv_sec = datagram.pcap_timestamp;
+    } else {
+        // use now()
+        std::timespec_get(&stamp, TIME_UTC);
+    }
+    _metrics->process_failed_datagram(stamp, datagram);
+}
+
+bool FlowStreamHandler::_device_filtered(const std::string &device_id) const
+{
+    return _f_enabled[Filters::OnlyDeviceInterfaces]
+        && (pcpp::IPv4Address::isValidIPv4Address(device_id) || pcpp::IPv6Address::isValidIPv6Address(device_id))
+        && _device_interfaces_list.count(device_id) == 0;
 }
 
 bool FlowStreamHandler::_filtering(FlowData &flow, const std::string &device_id)
@@ -699,6 +709,12 @@ void FlowMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, [[mayb
     std::shared_lock r_lock(other._mutex);
     std::unique_lock w_lock(_mutex);
 
+    if (group_enabled(group::FlowMetrics::Counters)) {
+        for (const auto &[id, exporter] : other._exporters) {
+            _exporters.try_emplace(id).first->second += exporter;
+        }
+    }
+
     for (const auto &device : other._devices_metrics) {
         const auto &deviceId = device.first;
         if (!_devices_metrics.count(deviceId)) {
@@ -807,9 +823,45 @@ void FlowMetricsBucket::specialized_merge(const AbstractMetricsBucket &o, [[mayb
     }
 }
 
+std::map<std::string, FlowExporter> FlowMetricsBucket::_exporters_by_name() const
+{
+    std::map<std::string, FlowExporter> by_name;
+    for (const auto &[id, exporter] : _exporters) {
+        by_name[_device_name(id)] += exporter;
+    }
+    return by_name;
+}
+
+template <typename Write>
+void FlowMetricsBucket::_write_exporters(const Metric::LabelMap &add_labels, Write write) const
+{
+    Counter received(FLOW_SCHEMA, {"datagrams_received"}, "Count of datagrams received, whether or not they could be decoded");
+    Counter failed(FLOW_SCHEMA, {"datagrams_failed"}, "Count of datagrams that could not be decoded, by reason");
+    Counter sets_without_template(FLOW_SCHEMA, {"sets_without_template"}, "Count of NetFlow v9 and IPFIX data sets skipped because no template for them has arrived");
+    auto write_value = [&write](Counter &counter, uint64_t value, const Metric::LabelMap &labels) {
+        counter.clear();
+        counter += value;
+        write(counter, labels);
+    };
+    for (const auto &[name, exporter] : _exporters_by_name()) {
+        auto labels = add_labels;
+        labels["device"] = name;
+        write_value(received, exporter.received, labels);
+        write_value(sets_without_template, exporter.sets_without_template, labels);
+        for (size_t i = 0; i < exporter.failed.size(); ++i) {
+            labels["reason"] = DECODE_FAILURE_REASONS[i];
+            write_value(failed, exporter.failed[i], labels);
+        }
+    }
+}
+
 void FlowMetricsBucket::to_prometheus(PrometheusSerializer &ser, Metric::LabelMap add_labels) const
 {
     std::shared_lock r_lock(_mutex);
+
+    if (group_enabled(group::FlowMetrics::Counters)) {
+        _write_exporters(add_labels, [&](const Counter &counter, const Metric::LabelMap &labels) { counter.to_prometheus(ser, labels); });
+    }
 
     for (const auto &device : _devices_metrics) {
         auto device_labels = add_labels;
@@ -981,6 +1033,10 @@ void FlowMetricsBucket::to_opentelemetry(metrics::v1::ScopeMetrics &scope, times
 {
     std::shared_lock r_lock(_mutex);
 
+    if (group_enabled(group::FlowMetrics::Counters)) {
+        _write_exporters(add_labels, [&](const Counter &counter, const Metric::LabelMap &labels) { counter.to_opentelemetry(scope, start_ts, end_ts, labels); });
+    }
+
     for (const auto &device : _devices_metrics) {
         auto device_labels = add_labels;
         auto deviceId = device.first;
@@ -1151,6 +1207,17 @@ void FlowMetricsBucket::to_json(json &j) const
 {
     std::shared_lock r_lock(_mutex);
 
+    if (group_enabled(group::FlowMetrics::Counters)) {
+        for (const auto &[name, exporter] : _exporters_by_name()) {
+            auto &device = j["devices"][name];
+            device["datagrams_received"] = exporter.received;
+            device["sets_without_template"] = exporter.sets_without_template;
+            for (size_t i = 0; i < exporter.failed.size(); ++i) {
+                device["datagrams_failed"][DECODE_FAILURE_REASONS[i]] = exporter.failed[i];
+            }
+        }
+    }
+
     for (const auto &device : _devices_metrics) {
         auto deviceId = device.first;
         DeviceEnrich *dev{nullptr};
@@ -1312,6 +1379,30 @@ void FlowMetricsBucket::to_json(json &j) const
             }
         }
     }
+}
+
+void FlowMetricsBucket::process_datagram(const std::string &exporter, uint32_t sets_without_template, std::optional<DecodeFailure> failure)
+{
+    if (!group_enabled(group::FlowMetrics::Counters)) {
+        return;
+    }
+    std::unique_lock lock(_mutex);
+    auto &counts = _exporters.try_emplace(exporter).first->second;
+    ++counts.received;
+    counts.sets_without_template += sets_without_template;
+    if (failure.has_value()) {
+        ++counts.failed[decode_failure_index(*failure)];
+    }
+}
+
+std::string FlowMetricsBucket::_device_name(const std::string &device_id) const
+{
+    if (_enrich_data) {
+        if (auto it = _enrich_data->find(device_id); it != _enrich_data->end()) {
+            return it->second.name;
+        }
+    }
+    return device_id;
 }
 
 void FlowMetricsBucket::process_flow(bool deep, const FlowPacket &payload, FlowCache &cache)
@@ -1601,6 +1692,71 @@ void FlowMetricsManager::process_flow(const FlowPacket &payload)
 {
     new_event(payload.stamp);
     // process in the "live" bucket
+    if (_see_exporter(payload.device_id)) {
+        live_bucket()->process_datagram(payload.device_id, payload.sets_without_template, std::nullopt);
+    }
     live_bucket()->process_flow(_deep_sampling_now, payload, _cache);
+}
+
+void FlowMetricsManager::process_failed_datagram(timespec stamp, const FailedDatagram &datagram)
+{
+    // not an event: the policy's events stay those it got flows from
+    check_period_shift(stamp);
+    if (_see_exporter(datagram.exporter)) {
+        live_bucket()->process_datagram(datagram.exporter, datagram.sets_without_template, datagram.failure);
+    }
+}
+
+bool FlowMetricsManager::_see_exporter(const std::string &exporter)
+{
+    if (exporter.empty()) {
+        return false;
+    }
+    auto now = _exporter_clock();
+    // not left to the next window: with num_periods 1 there is none
+    if (now >= _next_forget) {
+        _forget_exporters(*live_bucket(), now);
+    }
+    if (auto it = _seen_exporters.find(exporter); it != _seen_exporters.end()) {
+        it->second = now;
+        return true;
+    }
+    if (!_named_exporters.count(exporter)) {
+        if (_unnamed_seen >= MAX_UNNAMED_EXPORTERS) {
+            return false;
+        }
+        ++_unnamed_seen;
+    }
+    _seen_exporters.emplace(exporter, now);
+    return true;
+}
+
+void FlowMetricsManager::_forget_exporters(FlowMetricsBucket &bucket, ExporterClock::time_point now)
+{
+    _next_forget = now + std::chrono::seconds(PERIOD_SEC);
+    for (auto it = _seen_exporters.begin(); it != _seen_exporters.end();) {
+        if (now - it->second < EXPORTER_MEMORY || _named_exporters.count(it->first)) {
+            ++it;
+            continue;
+        }
+        bucket.remove_exporter(it->first);
+        --_unnamed_seen;
+        it = _seen_exporters.erase(it);
+    }
+}
+
+void FlowMetricsManager::on_new_bucket(FlowMetricsBucket &bucket)
+{
+    // under the bucket lock, so that nothing is written from the bucket before it has the names of its devices
+    if (!_enrich_data.empty()) {
+        bucket.set_enrich_data(&_enrich_data);
+    }
+    if (_summary_data.type != IpSummary::None) {
+        bucket.set_summary_data(&_summary_data);
+    }
+    _forget_exporters(bucket, _exporter_clock());
+    for (const auto &exporter : _seen_exporters) {
+        bucket.add_exporter(exporter.first);
+    }
 }
 }

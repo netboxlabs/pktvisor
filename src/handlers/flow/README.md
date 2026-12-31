@@ -6,12 +6,42 @@ It can attach to flow input streams and process and summarize general flow traff
 
 [FlowStreamHandler.h](FlowStreamHandler.h) contains the list of metrics.
 
+## Datagrams
+
+Three metrics of each device show whether it sends flow, and whether the flow input can read it. They are in the
+`counters` group, which is on by default.
+
+| Metric | Label | Counts |
+| --- | --- | --- |
+| `datagrams_received` | | the datagrams the device sent, whether or not they could be decoded. |
+| `datagrams_failed` | `reason` | the datagrams that could not be decoded: `truncated`, `unsupported_version` or `malformed`. The [flow input](../../inputs/flow/README.md#datagrams-that-cannot-be-decoded) says what each means. |
+| `sets_without_template` | | the NetFlow v9 and IPFIX data sets that were skipped because no template for them has arrived. |
+
+A device that sends NetFlow to an sFlow input, for example, has as many `datagrams_failed` with the reason
+`unsupported_version` as `datagrams_received`. One whose templates never arrive has `sets_without_template` in every
+window, and no `records_flows`.
+
+- **Windows.** Once a device has sent a datagram, every window has the three metrics for it, also when they are 0, until
+  the policy stops. So a device that stops sending reads 0. The other flow metrics, `records_flows` among them, are still
+  only in the windows in which the device sent flow that could be read.
+- **Filters.** With `only_device_interfaces`, only the devices it lists have them. An sFlow datagram that fails before its
+  agent address has been read goes by the address it came from, so it is counted only if that address is listed. The other filters choose flow records,
+  not datagrams: a datagram counts here whatever they leave out of it, and one that could not be decoded has no records to
+  choose from.
+- **Policies that share an input.** Each counts the input's datagrams for itself, under its own filter.
+- **Limits.** Anyone can send a datagram that claims any source address. So of the devices that neither
+  `only_device_interfaces` nor `device_map` lists, a policy counts the datagrams of the first 5000, and forgets one that
+  has sent nothing for a day. The devices those two list are always counted, so list yours if
+  others can reach the port.
+- **Devices with one name.** Two addresses that `device_map` gives the same name, such as a router's IPv4 and IPv6
+  ones, are one device here: their counts are added up.
+
 ## Policy attributes
 
 A policy that runs a flow handler can set `attributes` at the top level of the policy. Every flow series carries them, in the
 OpenTelemetry push and in the Prometheus output. Only policy-level attributes apply to flow; there are no per-target
 attributes. The attributes cannot reuse a label the flow handler sets (`device`, `device_interface`, `lat`, `lon`,
-`conversation`, `geo_loc`, `asn`, `ip`, `port`, `ip_port`, `dscp`, `ecn`, `interface`, `sampling_rate`) or the common ones (`policy`,
+`conversation`, `geo_loc`, `asn`, `ip`, `port`, `ip_port`, `dscp`, `ecn`, `interface`, `sampling_rate`, `reason`) or the common ones (`policy`,
 `handler`, `tap`, `le`, `quantile`): the policy does not load. `device_map` is unchanged and still maps device addresses to
 the `device` label. See the main [README](../../../README.md#policy-attributes).
 

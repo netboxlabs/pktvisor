@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "DecodeFailure.h"
 #include "EndianPortable.h"
 #include <cmath>
 #include <cstdint>
@@ -77,6 +78,13 @@ struct NFSample {
         uint32_t sampling_rate{0};
     };
     std::vector<Flows> flows;
+
+    /* Why process_netflow_packet() refused the datagram. Says nothing of one it decoded */
+    DecodeFailure failure{DecodeFailure::Malformed};
+
+    /* The data sets (v9 calls them FlowSets) that were skipped because no template for them has arrived. A datagram
+     * can hold some and still decode */
+    uint32_t sets_without_template{0};
 };
 
 /* Key for the template maps below. source_id (NetFlow Source ID / IPFIX
@@ -145,10 +153,14 @@ static bool process_netflow_v1(NFSample *sample)
     size_t offset;
 
     if (sample->raw_sample_len < sizeof(*nf1_hdr)) {
+        sample->failure = DecodeFailure::Truncated;
         return false;
     }
 
     if (sample->nflows == 0 || sample->nflows > NF1_MAXFLOWS || sample->raw_sample_len != NF1_PACKET_SIZE(sample->nflows)) {
+        if (sample->nflows <= NF1_MAXFLOWS && sample->raw_sample_len < NF1_PACKET_SIZE(sample->nflows)) {
+            sample->failure = DecodeFailure::Truncated;
+        }
         return false;
     }
 
@@ -193,10 +205,14 @@ static bool process_netflow_v5(NFSample *sample)
     size_t offset;
 
     if (sample->raw_sample_len < sizeof(*nf5_hdr)) {
+        sample->failure = DecodeFailure::Truncated;
         return false;
     }
 
     if (sample->nflows == 0 || sample->nflows > NF5_MAXFLOWS || sample->raw_sample_len != NF5_PACKET_SIZE(sample->nflows)) {
+        if (sample->nflows <= NF5_MAXFLOWS && sample->raw_sample_len < NF5_PACKET_SIZE(sample->nflows)) {
+            sample->failure = DecodeFailure::Truncated;
+        }
         return false;
     }
 
@@ -250,10 +266,14 @@ static bool process_netflow_v7(NFSample *sample)
     size_t offset;
 
     if (sample->raw_sample_len < sizeof(*nf7_hdr)) {
+        sample->failure = DecodeFailure::Truncated;
         return false;
     }
 
     if (sample->nflows == 0 || sample->nflows > NF7_MAXFLOWS || sample->raw_sample_len != NF7_PACKET_SIZE(sample->nflows)) {
+        if (sample->nflows <= NF7_MAXFLOWS && sample->raw_sample_len < NF7_PACKET_SIZE(sample->nflows)) {
+            sample->failure = DecodeFailure::Truncated;
+        }
         return false;
     }
 
@@ -662,6 +682,7 @@ static bool process_netflow_v9(NFSample *sample)
     struct NF9_HEADER *nf9_hdr = reinterpret_cast<struct NF9_HEADER *>(sample->raw_sample);
 
     if (sample->raw_sample_len < sizeof(*nf9_hdr)) {
+        sample->failure = DecodeFailure::Truncated;
         return false;
     }
 
@@ -676,6 +697,7 @@ static bool process_netflow_v9(NFSample *sample)
      * the end, silently reporting a truncated datagram as a valid empty
      * sample. */
     if (sample->raw_sample_len == sizeof(*nf9_hdr) && sample->nflows != 0) {
+        sample->failure = DecodeFailure::Truncated;
         return false;
     }
 
@@ -691,7 +713,7 @@ static bool process_netflow_v9(NFSample *sample)
     offset = sizeof(*nf9_hdr);
 
     std::vector<NFSample::Flows> flows;
-    bool truncated = false;
+    bool refused = false;
     for (i = 0;; i++) {
         /* Make sure we don't run off the end of the flow */
         if (offset >= sample->raw_sample_len) {
@@ -700,7 +722,8 @@ static bool process_netflow_v9(NFSample *sample)
 
         /* Fewer bytes than a FlowSet header: the datagram is cut off */
         if (sample->raw_sample_len - offset < sizeof(*flowset)) {
-            truncated = true;
+            sample->failure = DecodeFailure::Truncated;
+            refused = true;
             break;
         }
 
@@ -715,7 +738,8 @@ static bool process_netflow_v9(NFSample *sample)
          * parse error below, unlike reaching the natural end of the
          * datagram between FlowSets (the check above). */
         if (offset + flowset_len > sample->raw_sample_len) {
-            truncated = true;
+            sample->failure = DecodeFailure::Truncated;
+            refused = true;
             break;
         }
 
@@ -724,7 +748,7 @@ static bool process_netflow_v9(NFSample *sample)
          * 0 -- can never advance offset below, which would otherwise spin
          * on the same bytes forever, and is never legitimate either way. */
         if (flowset_len < sizeof(*flowset)) {
-            truncated = true;
+            refused = true;
             break;
         }
 
@@ -766,7 +790,7 @@ static bool process_netflow_v9(NFSample *sample)
                  * and keep processing the rest of the packet, since any
                  * real flow data elsewhere in the same datagram is still
                  * valid. */
-                /* XXX ratelimit */
+                ++sample->sets_without_template;
                 break;
             }
             /* The template id IS known, so a decode failure here means
@@ -789,7 +813,7 @@ static bool process_netflow_v9(NFSample *sample)
 
     sample->flows = flows;
 
-    if (truncated) {
+    if (refused) {
         return false;
     }
 
@@ -1223,6 +1247,7 @@ static bool process_netflow_v10(NFSample *sample)
     struct NF10_HEADER *nf10_hdr = reinterpret_cast<struct NF10_HEADER *>(sample->raw_sample);
 
     if (sample->raw_sample_len < sizeof(*nf10_hdr)) {
+        sample->failure = DecodeFailure::Truncated;
         return false;
     }
 
@@ -1249,7 +1274,7 @@ static bool process_netflow_v10(NFSample *sample)
     offset = sizeof(*nf10_hdr);
 
     std::vector<NFSample::Flows> flows;
-    bool truncated = false;
+    bool refused = false;
     for (i = 0;; i++) {
         /* Make sure we don't run off the end of the message */
         if (offset >= sample->raw_sample_len) {
@@ -1258,7 +1283,8 @@ static bool process_netflow_v10(NFSample *sample)
 
         /* Fewer bytes than a Set header: the message is cut off */
         if (sample->raw_sample_len - offset < sizeof(*flowset)) {
-            truncated = true;
+            sample->failure = DecodeFailure::Truncated;
+            refused = true;
             break;
         }
 
@@ -1272,7 +1298,8 @@ static bool process_netflow_v10(NFSample *sample)
          * truncated, not cleanly exhausted; that must still count as a
          * parse error below. */
         if (offset + flowset_len > sample->raw_sample_len) {
-            truncated = true;
+            sample->failure = DecodeFailure::Truncated;
+            refused = true;
             break;
         }
 
@@ -1282,7 +1309,7 @@ static bool process_netflow_v10(NFSample *sample)
          * otherwise spin on the same bytes forever, and is never
          * legitimate either way. */
         if (flowset_len < sizeof(*flowset)) {
-            truncated = true;
+            refused = true;
             break;
         }
 
@@ -1320,7 +1347,7 @@ static bool process_netflow_v10(NFSample *sample)
                  * keep processing the rest of the message, since any
                  * real flow data elsewhere in the same datagram is still
                  * valid. */
-                /* XXX ratelimit */
+                ++sample->sets_without_template;
                 break;
             }
             /* The template id IS known, so a decode failure here is
@@ -1339,7 +1366,7 @@ static bool process_netflow_v10(NFSample *sample)
 
     sample->flows = flows;
 
-    if (truncated) {
+    if (refused) {
         return false;
     }
 
@@ -1356,6 +1383,7 @@ static bool process_netflow_packet(NFSample *sample)
 {
     struct NF_HEADER_COMMON *hdr = reinterpret_cast<struct NF_HEADER_COMMON *>(sample->raw_sample);
     if (sample->raw_sample_len < sizeof(*hdr)) {
+        sample->failure = DecodeFailure::Truncated;
         return false;
     }
 
@@ -1374,6 +1402,7 @@ static bool process_netflow_packet(NFSample *sample)
     case 10:
         return process_netflow_v10(sample);
     default:
+        sample->failure = DecodeFailure::UnsupportedVersion;
         return false;
     }
 }

@@ -13,8 +13,11 @@
 #include "StreamHandler.h"
 #include "VisorLRUList.h"
 #include "utils.h"
+#include <array>
+#include <chrono>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace visor::handler::flow {
 
@@ -99,6 +102,8 @@ struct FlowPacket {
     std::string device_id;
     timespec stamp;
     uint64_t filtered;
+    // the data sets of the datagram that were skipped because no template for them has arrived
+    uint32_t sets_without_template{0};
     std::vector<FlowData> flow_data;
 
     FlowPacket(std::string id, timespec stamp)
@@ -261,6 +266,27 @@ struct FlowDevice {
     }
 };
 
+// What the input made of an exporter's datagrams. Kept apart from FlowDevice, which only an exporter whose datagrams
+// decode has: a device's records_flows stops when its flows do, and dashboards find the exporters that went quiet by it
+//
+// Plain numbers, since every window opens with one of these for each exporter seen: the counters' names and descriptions
+// are added when they are written
+struct FlowExporter {
+    uint64_t received{0};
+    uint64_t sets_without_template{0};
+    // by decode_failure_index
+    std::array<uint64_t, DECODE_FAILURE_REASONS.size()> failed{};
+
+    void operator+=(const FlowExporter &other)
+    {
+        received += other.received;
+        sets_without_template += other.sets_without_template;
+        for (size_t i = 0; i < failed.size(); ++i) {
+            failed[i] += other.failed[i];
+        }
+    }
+};
+
 class FlowMetricsBucket final : public visor::AbstractMetricsBucket
 {
 protected:
@@ -271,7 +297,16 @@ protected:
     uint64_t _topn_percentile_threshold{0};
     //  <DeviceId, FlowDevice>
     std::map<std::string, std::unique_ptr<FlowDevice>> _devices_metrics;
+    //  <DeviceId, FlowExporter>
+    std::map<std::string, FlowExporter> _exporters;
 
+    // the name a device's series carry: device_map's, or its address
+    std::string _device_name(const std::string &device_id) const;
+    // the exporters by the name their series carry: two addresses that device_map gives one name are one device
+    std::map<std::string, FlowExporter> _exporters_by_name() const;
+    // calls write(counter, labels) with each counter of each exporter
+    template <typename Write>
+    void _write_exporters(const Metric::LabelMap &add_labels, Write write) const;
     void _process_geo_metrics(FlowInterface *interface, FlowDirectionType type, const pcpp::IPv4Address &ipv4, uint64_t aggregator);
     void _process_geo_metrics(FlowInterface *interface, FlowDirectionType type, const pcpp::IPv6Address &ipv6, uint64_t aggregator);
 
@@ -311,6 +346,21 @@ public:
         _devices_metrics[device]->filtered += filtered;
     }
     void process_flow(bool deep, const FlowPacket &payload, FlowCache &cache);
+    // a datagram an exporter sent, with why it could not be decoded unless it was
+    void process_datagram(const std::string &exporter, uint32_t sets_without_template, std::optional<DecodeFailure> failure);
+    // an exporter that sent in an earlier window, so that this one has its series too, at 0
+    void add_exporter(const std::string &exporter)
+    {
+        if (group_enabled(group::FlowMetrics::Counters)) {
+            std::unique_lock lock(_mutex);
+            _exporters.try_emplace(exporter);
+        }
+    }
+    void remove_exporter(const std::string &exporter)
+    {
+        std::unique_lock lock(_mutex);
+        _exporters.erase(exporter);
+    }
     void process_interface(bool deep, FlowInterface *iface, const FlowData &flow, FlowCache &cache, FlowDirectionType type);
 };
 
@@ -321,6 +371,34 @@ class FlowMetricsManager final : public visor::AbstractMetricsManager<FlowMetric
     FlowCache _cache;
 
 public:
+    using ExporterClock = std::chrono::steady_clock;
+
+private:
+    // the exporters that have sent a datagram, each with when it last did. Every window gets their series, so that an
+    // exporter that stops sending reads 0 rather than nothing. Used, with the members below, only on the thread that
+    // brings the input's events and heartbeats.
+    //
+    // The time is this host's, not the datagram's: a NetFlow datagram's is its exporter's clock
+    std::unordered_map<std::string, ExporterClock::time_point> _seen_exporters;
+    ExporterClock::time_point (*_exporter_clock)(){&ExporterClock::now};
+    ExporterClock::time_point _next_forget{};
+    // the exporters the policy names: never forgotten, and not held to MAX_UNNAMED_EXPORTERS
+    std::unordered_set<std::string> _named_exporters;
+    size_t _unnamed_seen{0};
+
+    // whether exporter's datagrams are counted. One with no name, an sFlow agent whose address is neither IPv4 nor IPv6,
+    // has no device to count them for
+    bool _see_exporter(const std::string &exporter);
+    // forgets the exporters quiet for EXPORTER_MEMORY, and takes them out of bucket
+    void _forget_exporters(FlowMetricsBucket &bucket, ExporterClock::time_point now);
+    void on_new_bucket(FlowMetricsBucket &bucket) override;
+
+public:
+    // The address a datagram claims to come from is easily forged, so the exporters the policy does not name are
+    // bounded in number, and forgotten once they have sent nothing for a day
+    static constexpr size_t MAX_UNNAMED_EXPORTERS = 5000;
+    static constexpr std::chrono::hours EXPORTER_MEMORY{24};
+
     FlowMetricsManager(const Configurable *window_config)
         : visor::AbstractMetricsManager<FlowMetricsBucket>(window_config)
     {
@@ -332,6 +410,18 @@ public:
         if (!_enrich_data.empty()) {
             live_bucket()->set_enrich_data(&_enrich_data);
         }
+    }
+
+    // for tests, before the handler starts
+    void set_exporter_clock(ExporterClock::time_point (*clock)())
+    {
+        _exporter_clock = clock;
+    }
+
+    // before the handler starts
+    inline void set_named_exporters(std::unordered_set<std::string> exporters)
+    {
+        _named_exporters = std::move(exporters);
     }
 
     inline void set_summary_data(SummaryData summary_data)
@@ -347,16 +437,7 @@ public:
         live_bucket()->process_filtered(filtered, device);
     }
     void process_flow(const FlowPacket &payload);
-
-    void on_period_shift([[maybe_unused]] timespec stamp, [[maybe_unused]] const FlowMetricsBucket *maybe_expiring_bucket) override
-    {
-        if (!_enrich_data.empty()) {
-            live_bucket()->set_enrich_data(&_enrich_data);
-        }
-        if (_summary_data.type != IpSummary::None) {
-            live_bucket()->set_summary_data(&_summary_data);
-        }
-    }
+    void process_failed_datagram(timespec stamp, const FailedDatagram &datagram);
 };
 
 class FlowStreamHandler final : public visor::StreamMetricsHandler<FlowMetricsManager>
@@ -368,6 +449,7 @@ class FlowStreamHandler final : public visor::StreamMetricsHandler<FlowMetricsMa
 
     sigslot::connection _sflow_connection;
     sigslot::connection _netflow_connection;
+    sigslot::connection _failed_datagram_connection;
     sigslot::connection _heartbeat_connection;
     sigslot::connection _start_tstamp_connection;
     sigslot::connection _end_tstamp_connection;
@@ -432,11 +514,14 @@ class FlowStreamHandler final : public visor::StreamMetricsHandler<FlowMetricsMa
 
     void process_sflow_cb(const SFSample &, size_t);
     void process_netflow_cb(const std::string &, const NFSample &, size_t);
+    void process_failed_datagram_cb(const FailedDatagram &);
     void set_start_tstamp(timespec stamp);
     void set_end_tstamp(timespec stamp);
 
     void _parse_ports(const std::vector<std::string> &port_list);
     std::vector<std::pair<uint32_t, uint32_t>> _parse_interfaces(const std::vector<std::string> &interface_list);
+    // whether only_device_interfaces leaves out every flow of the device
+    bool _device_filtered(const std::string &device_id) const;
     bool _filtering(FlowData &flow, const std::string &device_id);
 
 public:
@@ -446,7 +531,7 @@ public:
     // visor::AbstractModule
     std::vector<std::string> own_label_names() const override
     {
-        return {"device", "device_interface", "lat", "lon", "conversation", "geo_loc", "asn", "ip", "port", "ip_port", "dscp", "ecn", "interface", "sampling_rate"};
+        return {"device", "device_interface", "lat", "lon", "conversation", "geo_loc", "asn", "ip", "port", "ip_port", "dscp", "ecn", "interface", "sampling_rate", "reason"};
     }
 
     std::string schema_key() const override
